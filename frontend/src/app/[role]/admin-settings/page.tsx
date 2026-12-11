@@ -3,6 +3,7 @@
 import { Suspense, useState, useEffect, useMemo } from "react";
 import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { useSession } from "next-auth/react";
 import { useQuery } from "@tanstack/react-query";
 import api from "@/lib/api";
 import { toast } from "sonner";
@@ -47,10 +48,28 @@ function AdminSettingsContent() {
   const params = useParams();
   const router = useRouter();
   const searchParams = useSearchParams();
+  const { data: session, status: sessionStatus } = useSession();
   const roleSlug = (params?.role as string) || "superadmin";
 
+  const currentUserRoles: string[] = (session?.user as any)?.roles || [];
+  const canAccessMaintenance =
+    currentUserRoles.includes("SUPERADMIN") || currentUserRoles.includes("ULTRA_ADMIN");
+
+  const allowedDefaultTabKeys = useMemo(
+    () =>
+      canAccessMaintenance
+        ? DEFAULT_ADMIN_TAB_KEYS
+        : DEFAULT_ADMIN_TAB_KEYS.filter((k) => k !== "maintenance"),
+    [canAccessMaintenance]
+  );
+
   const rawTabParam = searchParams.get("tab");
-  const initialTab = rawTabParam === "pax" ? "factory" : ((rawTabParam as TabKey) || "overview");
+  const initialTab =
+    rawTabParam === "pax"
+      ? "factory"
+      : rawTabParam === "maintenance" && !canAccessMaintenance
+      ? "overview"
+      : ((rawTabParam as TabKey) || "overview");
   const [activeTab, setActiveTab] = useState<TabKey>(initialTab);
 
   // Tab Alignment (Drag-and-Drop) state with local persistence
@@ -135,24 +154,38 @@ function AdminSettingsContent() {
   };
 
   const isCustomTabOrder = useMemo(() => {
-    if (tabOrder.length !== DEFAULT_ADMIN_TAB_KEYS.length) return true;
-    return tabOrder.some((key, i) => key !== DEFAULT_ADMIN_TAB_KEYS[i]);
-  }, [tabOrder]);
+    const visibleOrder = tabOrder.filter((k) => allowedDefaultTabKeys.includes(k));
+    if (visibleOrder.length !== allowedDefaultTabKeys.length) return true;
+    return visibleOrder.some((key, i) => key !== allowedDefaultTabKeys[i]);
+  }, [tabOrder, allowedDefaultTabKeys]);
 
-  // Sync tab with URL search parameter; safe redirect fallback for old tab=pax
+  // Sync tab with URL search parameter; safe redirect fallback for old tab=pax and restricted maintenance tab
   useEffect(() => {
     const tabParam = searchParams.get("tab");
     if (tabParam === "pax") {
       router.replace(`/${roleSlug}/admin-settings?tab=factory`, { scroll: false });
       setActiveTab("factory");
-    } else if (tabParam && ["overview", "factory", "warehouses", "qc", "vendors", "users", "maintenance"].includes(tabParam)) {
+    } else if (tabParam === "maintenance") {
+      if (sessionStatus === "loading") return;
+      if (!canAccessMaintenance) {
+        toast.error("Access denied: Maintenance & Purge is restricted to Super Admin and Ultra Admin.");
+        setActiveTab("overview");
+        router.replace(`/${roleSlug}/admin-settings`, { scroll: false });
+      } else {
+        setActiveTab("maintenance");
+      }
+    } else if (tabParam && ["overview", "factory", "warehouses", "qc", "vendors", "users"].includes(tabParam)) {
       setActiveTab(tabParam as TabKey);
     } else if (!tabParam) {
       setActiveTab("overview");
     }
-  }, [searchParams, roleSlug, router]);
+  }, [searchParams, roleSlug, router, canAccessMaintenance, sessionStatus]);
 
   const handleTabChange = (tab: TabKey) => {
+    if (tab === "maintenance" && !canAccessMaintenance) {
+      toast.error("Access denied: Maintenance & Purge is restricted to Super Admin and Ultra Admin.");
+      return;
+    }
     setActiveTab(tab);
     const newUrl = tab === "overview" 
       ? `/${roleSlug}/admin-settings` 
@@ -205,7 +238,7 @@ function AdminSettingsContent() {
     { key: "qc", label: "QC Limits", icon: ShieldCheck, badge: thresholds ? "Online" : undefined },
     { key: "vendors", label: "Vendors", icon: Truck, badge: vendors?.length ? `${vendors.length}` : undefined },
     { key: "users", label: "Personnel", icon: Users, badge: users?.length ? `${users.length}` : undefined },
-    { key: "maintenance", label: "Maintenance", icon: ShieldAlert },
+    ...(canAccessMaintenance ? [{ key: "maintenance" as TabKey, label: "Maintenance", icon: ShieldAlert }] : []),
   ];
 
   const orderedTabsConfig = useMemo(() => {
@@ -284,7 +317,7 @@ function AdminSettingsContent() {
       badge: `${users?.length || 0} Accounts`,
       features: ["Multi-Role Assignment", "Instant Token Revocation", "Operator Authorization"]
     },
-    {
+    ...(canAccessMaintenance ? [{
       tab: "maintenance" as TabKey,
       title: "Maintenance & Purge",
       desc: "Factory pre-commissioning tools, selective database purge, and irreversible system reset protocols.",
@@ -294,7 +327,7 @@ function AdminSettingsContent() {
       bgIcon: "bg-[#EAF5FF] border-[#D8E8FA] text-[#0878F9]",
       badge: "High-Security Zone",
       features: ["Selective Data Wipes", "Factory Reset Procedures", "Audit Safeguards"]
-    }
+    }] : [])
   ];
 
   return (
@@ -382,7 +415,7 @@ function AdminSettingsContent() {
 
       {/* 3. Segmented Tab Navigation Control — Single View, Every Option with Defined Border, No Scroll */}
       <div className="bg-[#F4F9FF] p-1 rounded-xl border border-[#D8E8FA] shadow-2xs w-full">
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-7 gap-1.5 w-full">
+        <div className={`grid grid-cols-2 sm:grid-cols-3 ${canAccessMaintenance ? "lg:grid-cols-7" : "lg:grid-cols-6"} gap-1.5 w-full`}>
           {orderedTabsConfig.map((tab) => {
             const isActive = activeTab === tab.key;
             const Icon = tab.icon;
@@ -775,8 +808,8 @@ function AdminSettingsContent() {
           </motion.div>
         )}
 
-        {/* System Maintenance Tab */}
-        {activeTab === "maintenance" && (
+        {/* System Maintenance Tab — Restricted to SUPERADMIN and ULTRA_ADMIN */}
+        {activeTab === "maintenance" && canAccessMaintenance && (
           <motion.div
             key="maintenance"
             initial={{ opacity: 0, y: 8 }}

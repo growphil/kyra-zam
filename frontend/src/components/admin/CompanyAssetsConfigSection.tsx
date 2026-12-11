@@ -1,8 +1,8 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import api from "@/lib/api";
+import api, { getMediaUrl } from "@/lib/api";
 import {
   Wrench,
   Search,
@@ -32,7 +32,9 @@ import {
   ShieldCheck,
   Layers,
   Sparkles,
-  AlertCircle
+  AlertCircle,
+  UploadCloud,
+  Image as ImageIcon
 } from "lucide-react";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "framer-motion";
@@ -49,6 +51,8 @@ export type AssetCategory =
   | "SAFETY_EQUIPMENT"
   | "FACILITY"
   | "OTHER";
+
+export type AssetExpenseType = "CAPEX" | "OPEX";
 
 export type AssetStatus =
   | "OPERATIONAL"
@@ -71,7 +75,10 @@ export interface CompanyAssetItem {
   id: string;
   assetTag: string;
   name: string;
+  imageUrl?: string | null;
+  imageUrls?: string[];
   category: AssetCategory;
+  expenseType?: AssetExpenseType;
   manufacturer?: string | null;
   modelNumber?: string | null;
   serialNumber?: string | null;
@@ -113,6 +120,21 @@ const CATEGORY_CONFIG: Record<AssetCategory, { label: string; badgeClass: string
   OTHER: { label: "Other Asset", badgeClass: "bg-[#F4F9FF] text-[#526B91] border-[#D8E8FA]" }
 };
 
+const EXPENSE_TYPE_CONFIG: Record<AssetExpenseType, { label: string; fullLabel: string; desc: string; badgeClass: string }> = {
+  CAPEX: {
+    label: "CAPEX",
+    fullLabel: "CAPEX (Capital Expenditure)",
+    desc: "Long-term fixed capital asset",
+    badgeClass: "bg-[#EAF5FF] text-[#0878F9] border-[#D8E8FA]"
+  },
+  OPEX: {
+    label: "OPEX",
+    fullLabel: "OPEX (Operating Expenditure)",
+    desc: "Recurring / operational expense",
+    badgeClass: "bg-[#F4F9FF] text-[#0B2148] border-[#D8E8FA]"
+  }
+};
+
 const STATUS_CONFIG: Record<AssetStatus, { label: string; dotClass: string; badgeClass: string }> = {
   OPERATIONAL: { label: "Operational (Ready)", dotClass: "bg-[#0878F9]", badgeClass: "bg-[#EAF5FF] text-[#0878F9] border-[#D8E8FA]" },
   IN_USE: { label: "In Active Use", dotClass: "bg-[#0878F9]", badgeClass: "bg-[#EAF5FF] text-[#0878F9] border-[#D8E8FA]" },
@@ -152,6 +174,7 @@ export default function CompanyAssetsConfigSection() {
   // Filters & Search
   const [searchTerm, setSearchTerm] = useState("");
   const [categoryFilter, setCategoryFilter] = useState<string>("ALL");
+  const [expenseTypeFilter, setExpenseTypeFilter] = useState<string>("ALL");
   const [statusFilter, setStatusFilter] = useState<string>("ALL");
   const [departmentFilter, setDepartmentFilter] = useState<string>("ALL");
 
@@ -170,7 +193,10 @@ export default function CompanyAssetsConfigSection() {
   const [assetForm, setAssetForm] = useState({
     assetTag: "",
     name: "",
+    imageUrl: "",
+    imageUrls: [] as string[],
     category: "MACHINERY" as AssetCategory,
+    expenseType: "CAPEX" as AssetExpenseType,
     manufacturer: "",
     modelNumber: "",
     serialNumber: "",
@@ -187,6 +213,12 @@ export default function CompanyAssetsConfigSection() {
     nextMaintenanceDue: "",
     notes: ""
   });
+  const [isUploadingImage, setIsUploadingImage] = useState(false);
+  const [uploadingCount, setUploadingCount] = useState(0);
+  const [isDraggingImage, setIsDraggingImage] = useState(false);
+  const [activePreviewIdx, setActivePreviewIdx] = useState(0);
+  const [detailPreviewIdx, setDetailPreviewIdx] = useState(0);
+  const imageInputRef = useRef<HTMLInputElement | null>(null);
 
   const [assignForm, setAssignForm] = useState({
     assignedToUserId: "",
@@ -210,11 +242,12 @@ export default function CompanyAssetsConfigSection() {
 
   // Queries
   const { data: assets = [], isLoading: loadingAssets } = useQuery<CompanyAssetItem[]>({
-    queryKey: ["admin-factory-assets", searchTerm, categoryFilter, statusFilter, departmentFilter],
+    queryKey: ["admin-factory-assets", searchTerm, categoryFilter, expenseTypeFilter, statusFilter, departmentFilter],
     queryFn: async () => {
       const params = new URLSearchParams();
       if (searchTerm) params.append("search", searchTerm);
       if (categoryFilter !== "ALL") params.append("category", categoryFilter);
+      if (expenseTypeFilter !== "ALL") params.append("expenseType", expenseTypeFilter);
       if (statusFilter !== "ALL") params.append("status", statusFilter);
       if (departmentFilter !== "ALL") params.append("department", departmentFilter);
       const res = await api.get(`/admin/factory/assets?${params.toString()}`);
@@ -350,13 +383,17 @@ export default function CompanyAssetsConfigSection() {
   const handleOpenAddModal = () => {
     setIsEditing(false);
     setSelectedAsset(null);
+    setActivePreviewIdx(0);
     // Generate suggested tag: AST-YEAR-RAND
     const year = new Date().getFullYear();
     const randNum = Math.floor(1000 + Math.random() * 9000);
     setAssetForm({
       assetTag: `AST-${year}-${randNum}`,
       name: "",
+      imageUrl: "",
+      imageUrls: [],
       category: "MACHINERY",
+      expenseType: "CAPEX",
       manufacturer: "",
       modelNumber: "",
       serialNumber: "",
@@ -379,10 +416,20 @@ export default function CompanyAssetsConfigSection() {
   const handleOpenEditModal = (asset: CompanyAssetItem) => {
     setIsEditing(true);
     setSelectedAsset(asset);
+    setActivePreviewIdx(0);
+    const existingImages =
+      Array.isArray(asset.imageUrls) && asset.imageUrls.length > 0
+        ? asset.imageUrls
+        : asset.imageUrl
+        ? [asset.imageUrl]
+        : [];
     setAssetForm({
       assetTag: asset.assetTag,
       name: asset.name,
+      imageUrl: existingImages[0] || "",
+      imageUrls: existingImages,
       category: asset.category,
+      expenseType: asset.expenseType || "CAPEX",
       manufacturer: asset.manufacturer || "",
       modelNumber: asset.modelNumber || "",
       serialNumber: asset.serialNumber || "",
@@ -400,6 +447,108 @@ export default function CompanyAssetsConfigSection() {
       notes: asset.notes || ""
     });
     setIsAssetModalOpen(true);
+  };
+
+  const MAX_ASSET_IMAGES = 10;
+
+  const handleAssetImagesUpload = async (fileList: FileList | File[] | null | undefined) => {
+    if (!fileList || fileList.length === 0) return;
+    const files = Array.from(fileList);
+    const remainingSlots = MAX_ASSET_IMAGES - assetForm.imageUrls.length;
+    if (remainingSlots <= 0) {
+      toast.error(`Maximum of ${MAX_ASSET_IMAGES} images allowed per asset.`);
+      return;
+    }
+
+    const allowedTypes = ["image/jpeg", "image/jpg", "image/png", "image/webp"];
+    const validFiles: File[] = [];
+    for (const file of files.slice(0, remainingSlots)) {
+      if (!allowedTypes.includes(file.type.toLowerCase())) {
+        toast.error(`Skipped "${file.name}": only JPG, PNG, or WEBP images are supported.`);
+        continue;
+      }
+      if (file.size > 10 * 1024 * 1024) {
+        toast.error(`Skipped "${file.name}": exceeds 10MB limit.`);
+        continue;
+      }
+      validFiles.push(file);
+    }
+
+    if (files.length > remainingSlots) {
+      toast.info(`Only ${remainingSlots} image slot(s) remaining (max ${MAX_ASSET_IMAGES} per asset).`);
+    }
+    if (validFiles.length === 0) return;
+
+    setIsUploadingImage(true);
+    setUploadingCount(validFiles.length);
+    const uploadedUrls: string[] = [];
+
+    try {
+      for (const file of validFiles) {
+        const formData = new FormData();
+        formData.append("file", file);
+        const res = await api.post("/admin/factory/assets/upload-image", formData, {
+          headers: { "Content-Type": "multipart/form-data" }
+        });
+        if (res.data?.imageUrl) {
+          uploadedUrls.push(res.data.imageUrl);
+        }
+      }
+
+      if (uploadedUrls.length > 0) {
+        setAssetForm((prev) => {
+          const nextUrls = Array.from(new Set([...prev.imageUrls, ...uploadedUrls]));
+          return {
+            ...prev,
+            imageUrls: nextUrls,
+            imageUrl: nextUrls[0] || ""
+          };
+        });
+        toast.success(
+          uploadedUrls.length === 1
+            ? `Asset image uploaded`
+            : `${uploadedUrls.length} asset images uploaded`
+        );
+      }
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error || err?.message || "Failed to upload asset image(s)");
+    } finally {
+      setIsUploadingImage(false);
+      setUploadingCount(0);
+      if (imageInputRef.current) {
+        imageInputRef.current.value = "";
+      }
+    }
+  };
+
+  const handleRemoveAssetImage = (indexToRemove: number) => {
+    setAssetForm((prev) => {
+      const nextUrls = prev.imageUrls.filter((_, i) => i !== indexToRemove);
+      return {
+        ...prev,
+        imageUrls: nextUrls,
+        imageUrl: nextUrls[0] || ""
+      };
+    });
+    setActivePreviewIdx((prevIdx) => {
+      if (prevIdx >= indexToRemove && prevIdx > 0) return prevIdx - 1;
+      return 0;
+    });
+  };
+
+  const handleSetCoverImage = (indexToPromote: number) => {
+    setAssetForm((prev) => {
+      if (indexToPromote <= 0 || indexToPromote >= prev.imageUrls.length) return prev;
+      const chosen = prev.imageUrls[indexToPromote];
+      const nextUrls = [chosen, ...prev.imageUrls.filter((_, i) => i !== indexToPromote)];
+      return {
+        ...prev,
+        imageUrls: nextUrls,
+        imageUrl: nextUrls[0] || ""
+      };
+    });
+    setActivePreviewIdx(0);
+    toast.success("Primary cover image updated");
   };
 
   const handleOpenAssignModal = (asset: CompanyAssetItem) => {
@@ -431,6 +580,7 @@ export default function CompanyAssetsConfigSection() {
   };
 
   const handleOpenDetailModal = (assetId: string) => {
+    setDetailPreviewIdx(0);
     setDetailAssetId(assetId);
     setIsDetailModalOpen(true);
   };
@@ -445,7 +595,10 @@ export default function CompanyAssetsConfigSection() {
     const payload: any = {
       assetTag: assetForm.assetTag.trim().toUpperCase(),
       name: assetForm.name.trim(),
+      imageUrl: assetForm.imageUrls[0] || assetForm.imageUrl?.trim() || null,
+      imageUrls: assetForm.imageUrls,
       category: assetForm.category,
+      expenseType: assetForm.expenseType,
       manufacturer: assetForm.manufacturer.trim() || null,
       modelNumber: assetForm.modelNumber.trim() || null,
       serialNumber: assetForm.serialNumber.trim() || null,
@@ -591,6 +744,17 @@ export default function CompanyAssetsConfigSection() {
               ))}
             </select>
 
+            {/* CAPEX / OPEX Filter */}
+            <select
+              value={expenseTypeFilter}
+              onChange={(e) => setExpenseTypeFilter(e.target.value)}
+              className="bg-white border border-[#D8E8FA] rounded-xl py-1.5 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] cursor-pointer"
+            >
+              <option value="ALL">All (CAPEX & OPEX)</option>
+              <option value="CAPEX">CAPEX Only</option>
+              <option value="OPEX">OPEX Only</option>
+            </select>
+
             {/* Status Filter */}
             <select
               value={statusFilter}
@@ -619,12 +783,13 @@ export default function CompanyAssetsConfigSection() {
               ))}
             </select>
 
-            {(searchTerm || categoryFilter !== "ALL" || statusFilter !== "ALL" || departmentFilter !== "ALL") && (
+            {(searchTerm || categoryFilter !== "ALL" || expenseTypeFilter !== "ALL" || statusFilter !== "ALL" || departmentFilter !== "ALL") && (
               <button
                 type="button"
                 onClick={() => {
                   setSearchTerm("");
                   setCategoryFilter("ALL");
+                  setExpenseTypeFilter("ALL");
                   setStatusFilter("ALL");
                   setDepartmentFilter("ALL");
                 }}
@@ -709,21 +874,62 @@ export default function CompanyAssetsConfigSection() {
 
                         {/* Name & Model */}
                         <td className="px-4 py-3">
-                          <div className="font-semibold text-[#0B2148] text-xs">
-                            {asset.name}
-                          </div>
-                          {(asset.manufacturer || asset.modelNumber) && (
-                            <div className="text-[11px] text-[#526B91] mt-0.5">
-                              {[asset.manufacturer, asset.modelNumber].filter(Boolean).join(" • ")}
+                          <div className="flex items-center gap-2.5">
+                            {(() => {
+                              const thumbUrls =
+                                Array.isArray(asset.imageUrls) && asset.imageUrls.length > 0
+                                  ? asset.imageUrls
+                                  : asset.imageUrl
+                                  ? [asset.imageUrl]
+                                  : [];
+                              return (
+                                <div className="relative w-9 h-9 rounded-lg border border-[#D8E8FA] bg-[#F4F9FF] overflow-hidden flex items-center justify-center shrink-0">
+                                  {thumbUrls[0] ? (
+                                    <img
+                                      src={getMediaUrl(thumbUrls[0])}
+                                      alt={asset.name}
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <ImageIcon className="w-4 h-4 text-[#8A9EB5]" />
+                                  )}
+                                  {thumbUrls.length > 1 && (
+                                    <span className="absolute bottom-0 right-0 px-1 py-0.2 bg-[#0878F9] text-white text-[8px] font-mono font-bold rounded-tl">
+                                      +{thumbUrls.length - 1}
+                                    </span>
+                                  )}
+                                </div>
+                              );
+                            })()}
+                            <div className="min-w-0">
+                              <div className="font-semibold text-[#0B2148] text-xs truncate">
+                                {asset.name}
+                              </div>
+                              {(asset.manufacturer || asset.modelNumber) && (
+                                <div className="text-[11px] text-[#526B91] mt-0.5 truncate">
+                                  {[asset.manufacturer, asset.modelNumber].filter(Boolean).join(" • ")}
+                                </div>
+                              )}
                             </div>
-                          )}
+                          </div>
                         </td>
 
-                        {/* Category */}
+                        {/* Category & CAPEX/OPEX */}
                         <td className="px-4 py-3 whitespace-nowrap">
-                          <span className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-semibold border ${catCfg.badgeClass}`}>
-                            {catCfg.label}
-                          </span>
+                          <div className="flex flex-col items-start gap-1">
+                            <span className={`inline-flex items-center px-2 py-0.5 rounded-md text-[10px] font-semibold border ${catCfg.badgeClass}`}>
+                              {catCfg.label}
+                            </span>
+                            {(() => {
+                              const expKey: AssetExpenseType = asset.expenseType === "OPEX" ? "OPEX" : "CAPEX";
+                              const expCfg = EXPENSE_TYPE_CONFIG[expKey];
+                              return (
+                                <span className={`inline-flex items-center px-1.5 py-0.2 rounded text-[9px] font-mono font-bold border ${expCfg.badgeClass}`}>
+                                  {expCfg.label}
+                                </span>
+                              );
+                            })()}
+                          </div>
                         </td>
 
                         {/* Location / Dept */}
@@ -872,303 +1078,594 @@ export default function CompanyAssetsConfigSection() {
       </div>
 
       {/* ========================================================================= */}
-      {/* MODAL 1: ADD / EDIT ASSET MODAL */}
+      {/* MODAL 1: ADD / EDIT ASSET MODAL — FULL-WIDTH SINGLE-VIEW POPUP */}
       {/* ========================================================================= */}
       <AnimatePresence>
         {isAssetModalOpen && (
-          <div className="fixed inset-0 z-50 flex items-center justify-center p-4">
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-5 md:p-6 overflow-y-auto">
             <motion.div
               initial={{ opacity: 0 }}
               animate={{ opacity: 1 }}
               exit={{ opacity: 0 }}
               onClick={() => setIsAssetModalOpen(false)}
-              className="absolute inset-0 bg-[#061B3A]/60 backdrop-blur-xs"
+              className="fixed inset-0 bg-[#061B3A]/60 backdrop-blur-xs"
             />
             <motion.div
-              initial={{ scale: 0.95, opacity: 0, y: 10 }}
+              initial={{ scale: 0.96, opacity: 0, y: 12 }}
               animate={{ scale: 1, opacity: 1, y: 0 }}
-              exit={{ scale: 0.95, opacity: 0, y: 10 }}
-              className="relative w-full max-w-4xl bg-white rounded-2xl shadow-2xl border border-[#D8E8FA] overflow-hidden z-10 max-h-[90vh] flex flex-col"
+              exit={{ scale: 0.96, opacity: 0, y: 12 }}
+              transition={{ duration: 0.18, ease: "easeOut" }}
+              className="relative w-full max-w-6xl xl:max-w-7xl max-h-[94vh] bg-white rounded-2xl shadow-2xl border border-[#D8E8FA] overflow-hidden z-10 flex flex-col my-auto text-[#0B2148]"
             >
-              <div className="p-5 border-b border-[#D8E8FA] flex items-center justify-between bg-gradient-to-r from-blue-50/50 to-white">
-                <div className="flex items-center gap-2.5">
-                  <div className="w-8 h-8 rounded-lg bg-[#EAF5FF] border border-[#0878F9]/30 flex items-center justify-center text-[#0878F9]">
-                    <Wrench className="w-4 h-4" />
+              {/* Sticky Header */}
+              <div className="px-6 py-4 border-b border-[#D8E8FA] flex items-center justify-between bg-white shrink-0">
+                <div className="flex items-center gap-3">
+                  <div className="w-10 h-10 rounded-xl bg-[#EAF5FF] border border-[#D8E8FA] flex items-center justify-center text-[#0878F9] shadow-2xs">
+                    <Wrench className="w-5 h-5" />
                   </div>
                   <div>
-                    <h3 className="text-base font-bold text-[#0B2148]">
-                      {isEditing ? `Edit Asset: ${selectedAsset?.assetTag}` : "Register New Company Asset"}
-                    </h3>
+                    <div className="flex items-center gap-2">
+                      <h3 className="text-base sm:text-lg font-bold text-[#0B2148]">
+                        {isEditing ? `Edit Asset: ${selectedAsset?.assetTag}` : "Register New Company Asset"}
+                      </h3>
+                      <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA]">
+                        {assetForm.assetTag || "NEW"}
+                      </span>
+                      <span className={`text-[10px] font-mono font-bold px-2 py-0.5 rounded-full border ${EXPENSE_TYPE_CONFIG[assetForm.expenseType].badgeClass}`}>
+                        {assetForm.expenseType}
+                      </span>
+                    </div>
                     <p className="text-xs text-[#526B91]">
-                      Configure asset identifier, department, warranty, and initial operational status.
+                      Configure asset photograph, identifier, hardware specs, placement, warranty, and initial operational status.
                     </p>
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => setIsAssetModalOpen(false)}
-                  className="p-1 rounded-lg text-[#526B91] hover:text-[#0B2148] hover:bg-[#F4F9FF] transition-colors"
+                  className="p-2 rounded-xl bg-[#F4F9FF] hover:bg-[#EAF5FF] text-[#526B91] hover:text-[#0878F9] border border-[#D8E8FA] transition-colors cursor-pointer"
+                  title="Close Modal"
                 >
-                  <X className="w-5 h-5" />
+                  <X className="w-4 h-4" />
                 </button>
               </div>
 
-              <form onSubmit={handleSaveAssetSubmit} className="flex-1 overflow-y-auto p-5 space-y-4">
-                {/* Row 1: Asset Tag & Name */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">
-                      Asset Tag / Code <span className="text-red-500">*</span>
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={assetForm.assetTag}
-                      onChange={(e) => setAssetForm({ ...assetForm, assetTag: e.target.value })}
-                      placeholder="e.g. AST-2026-001"
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs font-mono font-bold text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
-                    />
-                    <p className="text-[10px] text-[#526B91] mt-0.5">Must be unique across the entire organization.</p>
-                  </div>
+              {/* Form Body - Spacious 2-Column Single-View Layout */}
+              <form onSubmit={handleSaveAssetSubmit} className="flex-1 flex flex-col overflow-hidden">
+                <div className="flex-1 overflow-y-auto p-5 sm:p-6 bg-[#F4F9FF]/40">
+                  <div className="grid grid-cols-1 lg:grid-cols-12 gap-5">
+                    
+                    {/* LEFT COLUMN (4 cols): Asset Image Upload + Classification & Status */}
+                    <div className="lg:col-span-4 space-y-4">
+                      
+                      {/* Asset Image Gallery Upload Card (Multiple Images Supported) */}
+                      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-[#D8E8FA] shadow-2xs space-y-3">
+                        <div className="flex items-center justify-between pb-1.5 border-b border-[#D8E8FA]">
+                          <h4 className="text-xs font-bold text-[#0B2148] uppercase tracking-wider flex items-center gap-1.5">
+                            <ImageIcon className="w-4 h-4 text-[#0878F9]" />
+                            Asset Photographs
+                          </h4>
+                          <span className="text-[10px] font-mono font-semibold px-2 py-0.5 rounded-full bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA]">
+                            {assetForm.imageUrls.length} / {MAX_ASSET_IMAGES}
+                          </span>
+                        </div>
 
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">
-                      Asset Name <span className="text-red-500">*</span>
-                    </label>
-                    <input
-                      type="text"
-                      required
-                      value={assetForm.name}
-                      onChange={(e) => setAssetForm({ ...assetForm, name: e.target.value })}
-                      placeholder="e.g. Ultrasonic Spot Welder Line 2"
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
-                    />
+                        <input
+                          ref={imageInputRef}
+                          type="file"
+                          multiple
+                          accept="image/jpeg,image/png,image/webp"
+                          onChange={(e) => handleAssetImagesUpload(e.target.files)}
+                          className="hidden"
+                        />
+
+                        {assetForm.imageUrls.length > 0 ? (
+                          <div className="space-y-2.5">
+                            {/* Active Main Preview */}
+                            <div className="relative w-full aspect-[16/10] rounded-xl overflow-hidden border border-[#D8E8FA] bg-[#F8FBFF]">
+                              <img
+                                src={getMediaUrl(assetForm.imageUrls[activePreviewIdx] || assetForm.imageUrls[0])}
+                                alt={assetForm.name || "Asset Preview"}
+                                className="w-full h-full object-cover"
+                              />
+                              {activePreviewIdx === 0 && (
+                                <span className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-[#0878F9] text-white text-[10px] font-bold shadow-xs">
+                                  Cover Photo
+                                </span>
+                              )}
+                              {activePreviewIdx > 0 && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleSetCoverImage(activePreviewIdx)}
+                                  className="absolute top-2 left-2 px-2 py-0.5 rounded-md bg-white/95 hover:bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA] text-[10px] font-bold shadow-xs cursor-pointer transition-colors"
+                                >
+                                  Set as Cover
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                disabled={isUploadingImage}
+                                onClick={() => handleRemoveAssetImage(activePreviewIdx)}
+                                className="absolute top-2 right-2 p-1.5 rounded-lg bg-white/95 hover:bg-rose-50 text-[#526B91] hover:text-rose-600 border border-[#D8E8FA] shadow-xs cursor-pointer transition-colors"
+                                title="Remove this photo"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                              {isUploadingImage && (
+                                <div className="absolute inset-0 bg-white/80 flex flex-col items-center justify-center gap-1.5">
+                                  <Loader2 className="w-6 h-6 text-[#0878F9] animate-spin" />
+                                  <span className="text-xs font-semibold text-[#0B2148]">
+                                    Uploading {uploadingCount > 1 ? `${uploadingCount} images` : "image"}...
+                                  </span>
+                                </div>
+                              )}
+                            </div>
+
+                            {/* Multi-Image Thumbnail Strip */}
+                            <div className="grid grid-cols-5 gap-1.5">
+                              {assetForm.imageUrls.map((url, imgIdx) => (
+                                <div
+                                  key={`${url}-${imgIdx}`}
+                                  onClick={() => setActivePreviewIdx(imgIdx)}
+                                  className={`relative aspect-square rounded-lg overflow-hidden border-2 cursor-pointer transition-all group ${
+                                    activePreviewIdx === imgIdx
+                                      ? "border-[#0878F9] ring-1 ring-[#0878F9]/30"
+                                      : "border-[#D8E8FA] hover:border-[#0878F9]/50"
+                                  }`}
+                                >
+                                  <img
+                                    src={getMediaUrl(url)}
+                                    alt={`Asset photo ${imgIdx + 1}`}
+                                    className="w-full h-full object-cover"
+                                  />
+                                  {imgIdx === 0 && (
+                                    <span className="absolute bottom-0 inset-x-0 bg-[#0878F9]/90 text-white text-[8px] font-bold text-center py-0.5">
+                                      Cover
+                                    </span>
+                                  )}
+                                  <button
+                                    type="button"
+                                    onClick={(e) => {
+                                      e.stopPropagation();
+                                      handleRemoveAssetImage(imgIdx);
+                                    }}
+                                    className="absolute top-0.5 right-0.5 w-4 h-4 rounded-full bg-white/90 text-[#0B2148] hover:text-rose-600 flex items-center justify-center opacity-0 group-hover:opacity-100 transition-opacity cursor-pointer shadow-xs"
+                                    title="Remove photo"
+                                  >
+                                    <X className="w-2.5 h-2.5" />
+                                  </button>
+                                </div>
+                              ))}
+
+                              {/* Quick Add More Tile */}
+                              {assetForm.imageUrls.length < MAX_ASSET_IMAGES && (
+                                <button
+                                  type="button"
+                                  disabled={isUploadingImage}
+                                  onClick={() => imageInputRef.current?.click()}
+                                  className="aspect-square rounded-lg border-2 border-dashed border-[#D8E8FA] hover:border-[#0878F9] bg-[#F8FBFF] hover:bg-[#EAF5FF] flex flex-col items-center justify-center text-[#0878F9] transition-colors cursor-pointer disabled:opacity-50"
+                                  title="Add more photos"
+                                >
+                                  <Plus className="w-4 h-4" />
+                                  <span className="text-[8px] font-bold mt-0.5">Add</span>
+                                </button>
+                              )}
+                            </div>
+
+                            {/* Add More / Clear All Controls */}
+                            <div className="flex items-center gap-2">
+                              <button
+                                type="button"
+                                disabled={isUploadingImage || assetForm.imageUrls.length >= MAX_ASSET_IMAGES}
+                                onClick={() => imageInputRef.current?.click()}
+                                className="flex-1 flex items-center justify-center gap-1.5 px-3 py-2 rounded-xl bg-[#EAF5FF] hover:bg-[#D8E8FA] text-[#0878F9] border border-[#D8E8FA] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                              >
+                                <UploadCloud className="w-3.5 h-3.5" />
+                                Add More Photos
+                              </button>
+                              <button
+                                type="button"
+                                disabled={isUploadingImage}
+                                onClick={() => {
+                                  setAssetForm((prev) => ({ ...prev, imageUrls: [], imageUrl: "" }));
+                                  setActivePreviewIdx(0);
+                                }}
+                                className="px-3 py-2 rounded-xl bg-white hover:bg-[#F4F9FF] text-[#526B91] hover:text-rose-600 border border-[#D8E8FA] text-xs font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                                title="Clear All Photos"
+                              >
+                                Clear All
+                              </button>
+                            </div>
+                          </div>
+                        ) : (
+                          <div
+                            onClick={() => !isUploadingImage && imageInputRef.current?.click()}
+                            onDragOver={(e) => {
+                              e.preventDefault();
+                              setIsDraggingImage(true);
+                            }}
+                            onDragLeave={() => setIsDraggingImage(false)}
+                            onDrop={(e) => {
+                              e.preventDefault();
+                              setIsDraggingImage(false);
+                              handleAssetImagesUpload(e.dataTransfer.files);
+                            }}
+                            className={`w-full aspect-[16/10] rounded-xl border-2 border-dashed flex flex-col items-center justify-center p-4 text-center transition-all cursor-pointer ${
+                              isDraggingImage
+                                ? "border-[#0878F9] bg-[#EAF5FF]"
+                                : isUploadingImage
+                                ? "border-[#D8E8FA] bg-[#F8FBFF] cursor-not-allowed"
+                                : "border-[#D8E8FA] bg-[#F8FBFF] hover:border-[#0878F9] hover:bg-[#EAF5FF]/50"
+                            }`}
+                          >
+                            {isUploadingImage ? (
+                              <div className="flex flex-col items-center gap-2">
+                                <Loader2 className="w-7 h-7 text-[#0878F9] animate-spin" />
+                                <p className="text-xs font-semibold text-[#0B2148]">
+                                  Uploading {uploadingCount > 1 ? `${uploadingCount} Asset Images` : "Asset Image"}...
+                                </p>
+                              </div>
+                            ) : (
+                              <>
+                                <div className="w-11 h-11 rounded-xl bg-[#EAF5FF] border border-[#D8E8FA] flex items-center justify-center text-[#0878F9] mb-2">
+                                  <UploadCloud className="w-5 h-5" />
+                                </div>
+                                <p className="text-xs font-bold text-[#0B2148]">Upload Asset Images</p>
+                                <p className="text-[11px] text-[#526B91] mt-0.5">
+                                  Drag & drop or click to select multiple photos
+                                </p>
+                                <p className="text-[10px] text-[#8A9EB5] mt-1">
+                                  JPG, PNG, WEBP • Up to {MAX_ASSET_IMAGES} images (10 MB each)
+                                </p>
+                              </>
+                            )}
+                          </div>
+                        )}
+                      </div>
+
+                      {/* Classification & Lifecycle Card */}
+                      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-[#D8E8FA] shadow-2xs space-y-3.5">
+                        <div className="flex items-center justify-between pb-1.5 border-b border-[#D8E8FA]">
+                          <h4 className="text-xs font-bold text-[#0B2148] uppercase tracking-wider flex items-center gap-1.5">
+                            <Tag className="w-4 h-4 text-[#0878F9]" />
+                            Classification & Status
+                          </h4>
+                          <span className="text-[10px] font-semibold text-[#526B91]">* Required</span>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold text-[#0B2148] mb-1">
+                            Asset Tag / Code <span className="text-red-500">*</span>
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={assetForm.assetTag}
+                            onChange={(e) => setAssetForm({ ...assetForm, assetTag: e.target.value })}
+                            placeholder="e.g. AST-2026-001"
+                            className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs font-mono font-bold text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
+                          />
+                          <p className="text-[10px] text-[#526B91] mt-0.5">Must be unique across the entire organization.</p>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold text-[#0B2148] mb-1">
+                            Expenditure Classification (CAPEX / OPEX) <span className="text-red-500">*</span>
+                          </label>
+                          <div className="grid grid-cols-2 gap-2">
+                            {(["CAPEX", "OPEX"] as AssetExpenseType[]).map((typeKey) => {
+                              const isSelected = assetForm.expenseType === typeKey;
+                              const cfg = EXPENSE_TYPE_CONFIG[typeKey];
+                              return (
+                                <button
+                                  key={typeKey}
+                                  type="button"
+                                  onClick={() => setAssetForm({ ...assetForm, expenseType: typeKey })}
+                                  className={`p-2.5 rounded-xl border text-left transition-all cursor-pointer ${
+                                    isSelected
+                                      ? "bg-[#EAF5FF] border-[#0878F9] ring-1 ring-[#0878F9]/25"
+                                      : "bg-[#F8FBFF] border-[#D8E8FA] hover:border-[#0878F9]/40 hover:bg-white"
+                                  }`}
+                                >
+                                  <div className="flex items-center justify-between">
+                                    <span className={`text-xs font-mono font-extrabold ${isSelected ? "text-[#0878F9]" : "text-[#0B2148]"}`}>
+                                      {cfg.label}
+                                    </span>
+                                    {isSelected && <Check className="w-3.5 h-3.5 text-[#0878F9]" />}
+                                  </div>
+                                  <p className="text-[10px] text-[#526B91] mt-0.5 leading-tight">{cfg.desc}</p>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold text-[#0B2148] mb-1">
+                            Category <span className="text-red-500">*</span>
+                          </label>
+                          <select
+                            value={assetForm.category}
+                            onChange={(e) => setAssetForm({ ...assetForm, category: e.target.value as AssetCategory })}
+                            className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
+                          >
+                            {Object.keys(CATEGORY_CONFIG).map((cat) => (
+                              <option key={cat} value={cat}>
+                                {CATEGORY_CONFIG[cat as AssetCategory].label}
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-1 xl:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">
+                              Operational Status <span className="text-red-500">*</span>
+                            </label>
+                            <select
+                              value={assetForm.status}
+                              onChange={(e) => setAssetForm({ ...assetForm, status: e.target.value as AssetStatus })}
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
+                            >
+                              {Object.keys(STATUS_CONFIG).map((st) => (
+                                <option key={st} value={st}>
+                                  {STATUS_CONFIG[st as AssetStatus].label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+
+                          <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">Asset Condition</label>
+                            <select
+                              value={assetForm.condition}
+                              onChange={(e) => setAssetForm({ ...assetForm, condition: e.target.value as AssetCondition })}
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
+                            >
+                              {Object.keys(CONDITION_CONFIG).map((cond) => (
+                                <option key={cond} value={cond}>
+                                  {CONDITION_CONFIG[cond as AssetCondition].label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+
+                    </div>
+
+                    {/* RIGHT COLUMN (8 cols): Equipment Details, Placement, Acquisition & Notes */}
+                    <div className="lg:col-span-8 space-y-4">
+                      
+                      {/* Equipment Identity & Hardware Details */}
+                      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-[#D8E8FA] shadow-2xs space-y-3.5">
+                        <div className="flex items-center justify-between pb-1.5 border-b border-[#D8E8FA]">
+                          <h4 className="text-xs font-bold text-[#0B2148] uppercase tracking-wider flex items-center gap-1.5">
+                            <Layers className="w-4 h-4 text-[#0878F9]" />
+                            Equipment Identity & Hardware Specifications
+                          </h4>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold text-[#0B2148] mb-1">
+                            Asset Name <span className="text-red-500">*</span>
+                          </label>
+                          <input
+                            type="text"
+                            required
+                            value={assetForm.name}
+                            onChange={(e) => setAssetForm({ ...assetForm, name: e.target.value })}
+                            placeholder="e.g. Ultrasonic Spot Welder Line 2"
+                            className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2.5 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
+                          />
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                          <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">Manufacturer</label>
+                            <input
+                              type="text"
+                              value={assetForm.manufacturer}
+                              onChange={(e) => setAssetForm({ ...assetForm, manufacturer: e.target.value })}
+                              placeholder="e.g. Miyachi / KUKA"
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">Model Number</label>
+                            <input
+                              type="text"
+                              value={assetForm.modelNumber}
+                              onChange={(e) => setAssetForm({ ...assetForm, modelNumber: e.target.value })}
+                              placeholder="e.g. UW-5000"
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">Serial Number</label>
+                            <input
+                              type="text"
+                              value={assetForm.serialNumber}
+                              onChange={(e) => setAssetForm({ ...assetForm, serialNumber: e.target.value })}
+                              placeholder="e.g. SN-883719"
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs font-mono text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
+                            />
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Placement & Custodian Assignment */}
+                      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-[#D8E8FA] shadow-2xs space-y-3.5">
+                        <div className="flex items-center justify-between pb-1.5 border-b border-[#D8E8FA]">
+                          <h4 className="text-xs font-bold text-[#0B2148] uppercase tracking-wider flex items-center gap-1.5">
+                            <MapPin className="w-4 h-4 text-[#0878F9]" />
+                            Facility Placement & Custodian
+                          </h4>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                          <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">Department</label>
+                            <select
+                              value={assetForm.department}
+                              onChange={(e) => setAssetForm({ ...assetForm, department: e.target.value })}
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
+                            >
+                              {STANDARD_DEPARTMENTS.map((dept) => (
+                                <option key={dept} value={dept}>
+                                  {dept}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">Physical Location</label>
+                            <input
+                              type="text"
+                              value={assetForm.location}
+                              onChange={(e) => setAssetForm({ ...assetForm, location: e.target.value })}
+                              placeholder="e.g. Bay 4, Pack Assembly Zone"
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">Assigned Custodian / Operator</label>
+                            <select
+                              value={assetForm.assignedToUserId}
+                              onChange={(e) => setAssetForm({ ...assetForm, assignedToUserId: e.target.value })}
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
+                            >
+                              <option value="">-- Unassigned (Shared / Facility) --</option>
+                              {usersList.map((u: any) => (
+                                <option key={u.id} value={u.id}>
+                                  {u.name} ({u.role || u.email})
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+                      </div>
+
+                      {/* Acquisition, Warranty & Maintenance */}
+                      <div className="bg-white p-4 sm:p-5 rounded-2xl border border-[#D8E8FA] shadow-2xs space-y-3.5">
+                        <div className="flex items-center justify-between pb-1.5 border-b border-[#D8E8FA]">
+                          <h4 className="text-xs font-bold text-[#0B2148] uppercase tracking-wider flex items-center gap-1.5">
+                            <Calendar className="w-4 h-4 text-[#0878F9]" />
+                            Acquisition, Warranty & Maintenance Schedule
+                          </h4>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
+                          <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">Acquisition Date</label>
+                            <input
+                              type="date"
+                              value={assetForm.purchaseDate}
+                              onChange={(e) => setAssetForm({ ...assetForm, purchaseDate: e.target.value })}
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">Acquisition Cost ({currencySymbol})</label>
+                            <input
+                              type="number"
+                              step="any"
+                              min="0"
+                              value={assetForm.purchaseCost}
+                              onChange={(e) => setAssetForm({ ...assetForm, purchaseCost: e.target.value })}
+                              placeholder="0.00"
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs font-mono text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">Vendor / Supplier</label>
+                            <select
+                              value={assetForm.vendorId}
+                              onChange={(e) => setAssetForm({ ...assetForm, vendorId: e.target.value })}
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
+                            >
+                              <option value="">-- Direct / Unknown Vendor --</option>
+                              {vendorsList.map((v: any) => (
+                                <option key={v.id} value={v.id}>
+                                  {v.name}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">Warranty Expiry Date</label>
+                            <input
+                              type="date"
+                              value={assetForm.warrantyExpiry}
+                              onChange={(e) => setAssetForm({ ...assetForm, warrantyExpiry: e.target.value })}
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
+                            />
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">Next Maintenance / Calibration Due</label>
+                            <input
+                              type="date"
+                              value={assetForm.nextMaintenanceDue}
+                              onChange={(e) => setAssetForm({ ...assetForm, nextMaintenanceDue: e.target.value })}
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
+                            />
+                          </div>
+                        </div>
+
+                        <div>
+                          <label className="block text-xs font-semibold text-[#0B2148] mb-1">Technical Specs & Maintenance Notes</label>
+                          <textarea
+                            rows={2}
+                            value={assetForm.notes}
+                            onChange={(e) => setAssetForm({ ...assetForm, notes: e.target.value })}
+                            placeholder="Enter power ratings, calibration standards, operating manual links or notes..."
+                            className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white resize-none"
+                          />
+                        </div>
+                      </div>
+
+                    </div>
+
                   </div>
                 </div>
 
-                {/* Row 2: Category & Status */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">
-                      Category <span className="text-red-500">*</span>
-                    </label>
-                    <select
-                      value={assetForm.category}
-                      onChange={(e) => setAssetForm({ ...assetForm, category: e.target.value as AssetCategory })}
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
+                {/* Sticky Footer */}
+                <div className="px-6 py-4 border-t border-[#D8E8FA] bg-white flex items-center justify-between gap-3 shrink-0">
+                  <div className="hidden sm:flex items-center gap-2 text-xs text-[#526B91]">
+                    <span className="font-mono font-bold text-[#0B2148]">{assetForm.assetTag || "AST-NEW"}</span>
+                    <span>•</span>
+                    <span className="font-mono font-bold text-[#0878F9]">{assetForm.expenseType}</span>
+                    <span>•</span>
+                    <span>{CATEGORY_CONFIG[assetForm.category]?.label}</span>
+                    {assetForm.imageUrls.length > 0 && (
+                      <>
+                        <span>•</span>
+                        <span className="text-[#0878F9] font-semibold">
+                          {assetForm.imageUrls.length} {assetForm.imageUrls.length === 1 ? "Photo" : "Photos"} Attached
+                        </span>
+                      </>
+                    )}
+                  </div>
+                  <div className="flex items-center gap-2.5 ml-auto">
+                    <button
+                      type="button"
+                      onClick={() => setIsAssetModalOpen(false)}
+                      className="px-5 py-2.5 rounded-xl text-xs font-semibold text-[#526B91] hover:text-[#0B2148] bg-[#F4F9FF] hover:bg-[#EAF5FF] border border-[#D8E8FA] transition-colors cursor-pointer"
                     >
-                      {Object.keys(CATEGORY_CONFIG).map((cat) => (
-                        <option key={cat} value={cat}>
-                          {CATEGORY_CONFIG[cat as AssetCategory].label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">
-                      Operational Status <span className="text-red-500">*</span>
-                    </label>
-                    <select
-                      value={assetForm.status}
-                      onChange={(e) => setAssetForm({ ...assetForm, status: e.target.value as AssetStatus })}
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
+                      Cancel
+                    </button>
+                    <button
+                      type="submit"
+                      disabled={saveAssetMutation.isPending || isUploadingImage}
+                      className="flex items-center gap-1.5 px-6 py-2.5 bg-[#0878F9] hover:bg-[#0768D6] text-white rounded-xl text-xs font-bold shadow-xs transition-all disabled:opacity-50 cursor-pointer"
                     >
-                      {Object.keys(STATUS_CONFIG).map((st) => (
-                        <option key={st} value={st}>
-                          {STATUS_CONFIG[st as AssetStatus].label}
-                        </option>
-                      ))}
-                    </select>
+                      {saveAssetMutation.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                      <span>{isEditing ? "Save Asset Changes" : "Register Company Asset"}</span>
+                    </button>
                   </div>
-                </div>
-
-                {/* Row 3: Manufacturer, Model, Serial Number */}
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">Manufacturer</label>
-                    <input
-                      type="text"
-                      value={assetForm.manufacturer}
-                      onChange={(e) => setAssetForm({ ...assetForm, manufacturer: e.target.value })}
-                      placeholder="e.g. Miyachi / KUKA"
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">Model Number</label>
-                    <input
-                      type="text"
-                      value={assetForm.modelNumber}
-                      onChange={(e) => setAssetForm({ ...assetForm, modelNumber: e.target.value })}
-                      placeholder="e.g. UW-5000"
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">Serial Number</label>
-                    <input
-                      type="text"
-                      value={assetForm.serialNumber}
-                      onChange={(e) => setAssetForm({ ...assetForm, serialNumber: e.target.value })}
-                      placeholder="e.g. SN-883719"
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs font-mono text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
-                    />
-                  </div>
-                </div>
-
-                {/* Row 4: Department & Location */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">Department</label>
-                    <select
-                      value={assetForm.department}
-                      onChange={(e) => setAssetForm({ ...assetForm, department: e.target.value })}
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
-                    >
-                      {STANDARD_DEPARTMENTS.map((dept) => (
-                        <option key={dept} value={dept}>
-                          {dept}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">Physical Location</label>
-                    <input
-                      type="text"
-                      value={assetForm.location}
-                      onChange={(e) => setAssetForm({ ...assetForm, location: e.target.value })}
-                      placeholder="e.g. Bay 4, Pack Assembly Zone"
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
-                    />
-                  </div>
-                </div>
-
-                {/* Row 5: Assigned User & Condition */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">Assigned Custodian / Operator</label>
-                    <select
-                      value={assetForm.assignedToUserId}
-                      onChange={(e) => setAssetForm({ ...assetForm, assignedToUserId: e.target.value })}
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
-                    >
-                      <option value="">-- Unassigned (Shared / Facility) --</option>
-                      {usersList.map((u: any) => (
-                        <option key={u.id} value={u.id}>
-                          {u.name} ({u.role || u.email})
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">Asset Condition</label>
-                    <select
-                      value={assetForm.condition}
-                      onChange={(e) => setAssetForm({ ...assetForm, condition: e.target.value as AssetCondition })}
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
-                    >
-                      {Object.keys(CONDITION_CONFIG).map((cond) => (
-                        <option key={cond} value={cond}>
-                          {CONDITION_CONFIG[cond as AssetCondition].label}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {/* Row 6: Purchase Date & Purchase Cost */}
-                <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">Acquisition Date</label>
-                    <input
-                      type="date"
-                      value={assetForm.purchaseDate}
-                      onChange={(e) => setAssetForm({ ...assetForm, purchaseDate: e.target.value })}
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">Acquisition Cost ({currencySymbol})</label>
-                    <input
-                      type="number"
-                      step="any"
-                      min="0"
-                      value={assetForm.purchaseCost}
-                      onChange={(e) => setAssetForm({ ...assetForm, purchaseCost: e.target.value })}
-                      placeholder="0.00"
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs font-mono text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">Vendor / Supplier</label>
-                    <select
-                      value={assetForm.vendorId}
-                      onChange={(e) => setAssetForm({ ...assetForm, vendorId: e.target.value })}
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
-                    >
-                      <option value="">-- Direct / Unknown Vendor --</option>
-                      {vendorsList.map((v: any) => (
-                        <option key={v.id} value={v.id}>
-                          {v.name}
-                        </option>
-                      ))}
-                    </select>
-                  </div>
-                </div>
-
-                {/* Row 7: Warranty Expiry & Next Maintenance Due */}
-                <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">Warranty Expiry Date</label>
-                    <input
-                      type="date"
-                      value={assetForm.warrantyExpiry}
-                      onChange={(e) => setAssetForm({ ...assetForm, warrantyExpiry: e.target.value })}
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
-                    />
-                  </div>
-                  <div>
-                    <label className="block text-xs font-semibold text-[#0B2148] mb-1">Next Maintenance / Calibration Due</label>
-                    <input
-                      type="date"
-                      value={assetForm.nextMaintenanceDue}
-                      onChange={(e) => setAssetForm({ ...assetForm, nextMaintenanceDue: e.target.value })}
-                      className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
-                    />
-                  </div>
-                </div>
-
-                {/* Row 8: Notes */}
-                <div>
-                  <label className="block text-xs font-semibold text-[#0B2148] mb-1">Technical Specs & Maintenance Notes</label>
-                  <textarea
-                    rows={2}
-                    value={assetForm.notes}
-                    onChange={(e) => setAssetForm({ ...assetForm, notes: e.target.value })}
-                    placeholder="Enter power ratings, calibration standards, operating manual links or notes..."
-                    className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
-                  />
-                </div>
-
-                {/* Footer Buttons */}
-                <div className="pt-3 border-t border-[#D8E8FA] flex items-center justify-end gap-2.5">
-                  <button
-                    type="button"
-                    onClick={() => setIsAssetModalOpen(false)}
-                    className="px-4 py-2 rounded-xl text-xs font-semibold text-[#526B91] hover:bg-[#F4F9FF] transition-colors"
-                  >
-                    Cancel
-                  </button>
-                  <button
-                    type="submit"
-                    disabled={saveAssetMutation.isPending}
-                    className="flex items-center gap-1.5 px-5 py-2 bg-[#0878F9] hover:bg-[#0768D6] text-white rounded-xl text-xs font-bold shadow-xs transition-all disabled:opacity-50 cursor-pointer"
-                  >
-                    {saveAssetMutation.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    <span>{isEditing ? "Save Asset Changes" : "Register Company Asset"}</span>
-                  </button>
                 </div>
               </form>
             </motion.div>
@@ -1559,12 +2056,65 @@ export default function CompanyAssetsConfigSection() {
                 </div>
               ) : (
                 <div className="flex-1 overflow-y-auto p-5 space-y-5">
-                  {/* Quick Specs Grid */}
-                  <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 bg-[#F8FBFF] p-4 rounded-xl border border-[#D8E8FA]">
+                  {/* Asset Photo Gallery + Quick Specs */}
+                  {(() => {
+                    const detailImages =
+                      Array.isArray(detailedAsset.imageUrls) && detailedAsset.imageUrls.length > 0
+                        ? detailedAsset.imageUrls
+                        : detailedAsset.imageUrl
+                        ? [detailedAsset.imageUrl]
+                        : [];
+                    return (
+                      <div className="grid grid-cols-1 md:grid-cols-12 gap-4 items-start">
+                        {detailImages.length > 0 && (
+                          <div className="md:col-span-4 space-y-2">
+                            <div className="relative rounded-xl overflow-hidden border border-[#D8E8FA] bg-[#F8FBFF] aspect-[16/10]">
+                              <img
+                                src={getMediaUrl(detailImages[detailPreviewIdx] || detailImages[0])}
+                                alt={detailedAsset.name}
+                                className="w-full h-full object-cover"
+                              />
+                              {detailImages.length > 1 && (
+                                <span className="absolute bottom-2 right-2 px-2 py-0.5 rounded-md bg-[#0B2148]/80 text-white text-[10px] font-mono font-bold">
+                                  {detailPreviewIdx + 1} / {detailImages.length}
+                                </span>
+                              )}
+                            </div>
+                            {detailImages.length > 1 && (
+                              <div className="grid grid-cols-5 gap-1.5">
+                                {detailImages.map((url, idx) => (
+                                  <button
+                                    key={`${url}-${idx}`}
+                                    type="button"
+                                    onClick={() => setDetailPreviewIdx(idx)}
+                                    className={`aspect-square rounded-lg overflow-hidden border-2 cursor-pointer transition-all ${
+                                      detailPreviewIdx === idx
+                                        ? "border-[#0878F9] ring-1 ring-[#0878F9]/30"
+                                        : "border-[#D8E8FA] hover:border-[#0878F9]/50"
+                                    }`}
+                                  >
+                                    <img
+                                      src={getMediaUrl(url)}
+                                      alt={`${detailedAsset.name} ${idx + 1}`}
+                                      className="w-full h-full object-cover"
+                                    />
+                                  </button>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        )}
+                        <div className={`${detailImages.length > 0 ? "md:col-span-8" : "md:col-span-12"} grid grid-cols-2 sm:grid-cols-4 gap-3 bg-[#F8FBFF] p-4 rounded-xl border border-[#D8E8FA]`}>
                     <div>
                       <p className="text-[10px] text-[#526B91] uppercase font-bold">Category</p>
                       <p className="text-xs font-semibold text-[#0B2148] mt-0.5">
                         {CATEGORY_CONFIG[detailedAsset.category]?.label}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-[#526B91] uppercase font-bold">Expenditure Type</p>
+                      <p className="text-xs font-mono font-bold text-[#0878F9] mt-0.5">
+                        {EXPENSE_TYPE_CONFIG[detailedAsset.expenseType === "OPEX" ? "OPEX" : "CAPEX"].fullLabel}
                       </p>
                     </div>
                     <div>
@@ -1610,6 +2160,9 @@ export default function CompanyAssetsConfigSection() {
                       </p>
                     </div>
                   </div>
+                  </div>
+                    );
+                  })()}
 
                   {/* Custodian Box */}
                   <div className="flex items-center justify-between p-3.5 bg-white border border-[#D8E8FA] rounded-xl shadow-2xs">

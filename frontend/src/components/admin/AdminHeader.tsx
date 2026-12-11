@@ -2,6 +2,7 @@
 
 import Link from "next/link";
 import { usePathname, useParams } from "next/navigation";
+import { useSession } from "next-auth/react";
 import { 
   Settings, 
   ShieldCheck, 
@@ -31,7 +32,12 @@ export default function AdminHeader({
 }: AdminHeaderProps) {
   const pathname = usePathname();
   const params = useParams();
+  const { data: session } = useSession();
   const roleSlug = (params?.role as string) || "superadmin";
+
+  const currentUserRoles: string[] = (session?.user as any)?.roles || [];
+  const canAccessMaintenance =
+    currentUserRoles.includes("SUPERADMIN") || currentUserRoles.includes("ULTRA_ADMIN");
 
   const adminTabs = [
     { label: "Overview", href: `/${roleSlug}/admin-settings`, icon: LayoutDashboard, exact: true },
@@ -40,7 +46,9 @@ export default function AdminHeader({
     { label: "QC Limits", href: `/${roleSlug}/admin-settings?tab=qc`, icon: ShieldCheck },
     { label: "Vendors", href: `/${roleSlug}/admin-settings?tab=vendors`, icon: Truck },
     { label: "Personnel", href: `/${roleSlug}/admin-settings?tab=users`, icon: Users },
-    { label: "Maintenance", href: `/${roleSlug}/admin-settings?tab=maintenance`, icon: ShieldAlert },
+    ...(canAccessMaintenance
+      ? [{ label: "Maintenance", href: `/${roleSlug}/admin-settings?tab=maintenance`, icon: ShieldAlert }]
+      : []),
   ];
 
   return (
@@ -84,7 +92,7 @@ export default function AdminHeader({
 
       {/* 3. Segmented Tab Navigation Control — Single View, Every Option with Defined Border, No Scroll */}
       <div className="bg-[#F4F9FF] p-1 rounded-xl border border-[#D8E8FA] shadow-2xs w-full">
-        <div className="grid grid-cols-2 sm:grid-cols-4 lg:grid-cols-8 gap-1.5 w-full">
+        <div className={`grid grid-cols-2 sm:grid-cols-3 ${canAccessMaintenance ? "lg:grid-cols-7" : "lg:grid-cols-6"} gap-1.5 w-full`}>
           {adminTabs.map((tab) => {
             const isActive = tab.exact 
               ? pathname === tab.href 

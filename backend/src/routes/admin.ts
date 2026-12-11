@@ -25,8 +25,13 @@ import {
 } from "../schemas/zod.schemas";
 import { Prisma } from "../generated/client";
 import bcrypt from "bcryptjs";
+import path from "path";
+import fs from "fs";
+import { v4 as uuidv4 } from "uuid";
 import { wsManager } from "../websocket/manager";
 import { getFactoryFinancialSettings } from "../services/factorySettings.service";
+import { StorageService } from "../services/storage.service";
+import { MediaCategory, MediaVisibility, MediaUploadStatus } from "../types/media.types";
 
 export async function adminRoutes(fastify: FastifyInstance) {
   // GET /admin/vendors - list all vendors (active and inactive, with resolved actual categories)
@@ -1303,7 +1308,7 @@ export async function adminRoutes(fastify: FastifyInstance) {
   // DELETE /admin/clear-data - System reset for production data
   fastify.delete(
     "/clear-data",
-    { preHandler: [requireRoles("ADMIN", "SUPERADMIN")] },
+    { preHandler: [requireRoles("ULTRA_ADMIN", "SUPERADMIN")] },
     async (request, reply) => {
       const { 
         clearPax = false, 
@@ -1409,7 +1414,7 @@ export async function adminRoutes(fastify: FastifyInstance) {
   // POST /admin/wipe-all-data - Complete database wipe, preserving ONLY 12 seed users & base config
   fastify.post(
     "/wipe-all-data",
-    { preHandler: [requireRoles("SUPERADMIN")] },
+    { preHandler: [requireRoles("ULTRA_ADMIN", "SUPERADMIN")] },
     async (request, reply) => {
       try {
         const STANDARD_SEED_USERS = [
@@ -2775,9 +2780,10 @@ export async function adminRoutes(fastify: FastifyInstance) {
     "/factory/assets",
     { preHandler: [fastify.authenticate] },
     async (request) => {
-      const { search, category, status, department, location } = request.query as {
+      const { search, category, expenseType, status, department, location } = request.query as {
         search?: string;
         category?: string;
+        expenseType?: string;
         status?: string;
         department?: string;
         location?: string;
@@ -2800,6 +2806,10 @@ export async function adminRoutes(fastify: FastifyInstance) {
 
       if (category && category !== "ALL") {
         where.category = category as any;
+      }
+
+      if (expenseType && expenseType !== "ALL" && ["CAPEX", "OPEX"].includes(expenseType)) {
+        where.expenseType = expenseType as any;
       }
 
       if (status && status !== "ALL") {
@@ -2886,6 +2896,87 @@ export async function adminRoutes(fastify: FastifyInstance) {
     }
   );
 
+  // POST /admin/factory/assets/upload-image
+  fastify.post(
+    "/factory/assets/upload-image",
+    { preHandler: [requireRoles("ADMIN", "SUPERADMIN")] },
+    async (request, reply) => {
+      const data = await request.file();
+      if (!data) {
+        return reply.status(400).send({ error: "No image file uploaded" });
+      }
+
+      const originalName = data.filename || "asset-image.png";
+      const ext = path.extname(originalName).toLowerCase();
+      const allowedExt = [".jpg", ".jpeg", ".png", ".webp"];
+      if (!allowedExt.includes(ext)) {
+        return reply.status(400).send({
+          error: `Unsupported image format "${ext}". Allowed formats: JPG, JPEG, PNG, WEBP.`
+        });
+      }
+
+      const buffer = await data.toBuffer();
+      const maxSizeBytes = 10 * 1024 * 1024; // 10MB
+      if (buffer.length > maxSizeBytes) {
+        return reply.status(400).send({
+          error: "Image size exceeds the 10MB limit."
+        });
+      }
+
+      const user = request.user as { id: string };
+      const uniqueFileName = `asset-${uuidv4()}${ext}`;
+      const mimeType = data.mimetype || (ext === ".png" ? "image/png" : ext === ".webp" ? "image/webp" : "image/jpeg");
+
+      // Prefer AWS S3 when STORAGE_DRIVER=s3 is active; fall back to local public uploads in dev
+      if ((process.env.STORAGE_DRIVER || "").toLowerCase() === "s3") {
+        try {
+          const objectKey = `kyra-zam/company-assets/images/${uniqueFileName}`;
+          await StorageService.uploadBuffer(buffer, objectKey, mimeType, { originalName });
+          const media = await prisma.mediaAsset.create({
+            data: {
+              objectKey,
+              bucket: StorageService.getBucketName(),
+              originalName,
+              mimeType,
+              fileExtension: ext,
+              fileSize: buffer.length,
+              category: MediaCategory.PRODUCT_IMAGE,
+              visibility: MediaVisibility.PUBLIC_CATALOG,
+              status: MediaUploadStatus.COMPLETED,
+              entityType: "company_asset",
+              uploadedById: user.id
+            }
+          });
+          return {
+            fileName: originalName,
+            imageUrl: `/media/${media.id}/file`,
+            mediaId: media.id,
+            mimeType,
+            fileSize: buffer.length,
+            storageDriver: "s3"
+          };
+        } catch (s3Err: any) {
+          console.warn("S3 asset image upload unavailable, falling back to local uploads:", s3Err?.message || s3Err);
+        }
+      }
+
+      const uploadDir = path.join(process.cwd(), "public", "uploads", "assets");
+      if (!fs.existsSync(uploadDir)) {
+        fs.mkdirSync(uploadDir, { recursive: true });
+      }
+      const targetPath = path.join(uploadDir, uniqueFileName);
+      fs.writeFileSync(targetPath, buffer);
+
+      return {
+        fileName: originalName,
+        imageUrl: `/public/uploads/assets/${uniqueFileName}`,
+        mimeType,
+        fileSize: buffer.length,
+        storageDriver: "local"
+      };
+    }
+  );
+
   // POST /admin/factory/assets
   fastify.post(
     "/factory/assets",
@@ -2918,13 +3009,27 @@ export async function adminRoutes(fastify: FastifyInstance) {
         }
       }
 
+      const normalizedImageUrls = Array.from(
+        new Set(
+          [
+            ...(Array.isArray(data.imageUrls) ? data.imageUrls : []),
+            ...(data.imageUrl ? [data.imageUrl] : [])
+          ]
+            .map((u) => u?.trim())
+            .filter((u): u is string => Boolean(u))
+        )
+      );
+
       const created = await prisma.$transaction(async (tx) => {
         const asset = await tx.companyAsset.create({
           data: {
             assetTag: data.assetTag.trim(),
             name: data.name.trim(),
             description: data.description?.trim() || null,
+            imageUrl: normalizedImageUrls[0] || null,
+            imageUrls: normalizedImageUrls,
             category: data.category as any,
+            expenseType: (data.expenseType || "CAPEX") as any,
             manufacturer: data.manufacturer?.trim() || null,
             modelNumber: data.modelNumber?.trim() || null,
             serialNumber: data.serialNumber?.trim() || null,
@@ -3014,7 +3119,23 @@ export async function adminRoutes(fastify: FastifyInstance) {
         if (data.assetTag !== undefined) payload.assetTag = data.assetTag.trim();
         if (data.name !== undefined) payload.name = data.name.trim();
         if (data.description !== undefined) payload.description = data.description?.trim() || null;
+        if (data.imageUrls !== undefined) {
+          const normalizedUrls = Array.from(
+            new Set(
+              data.imageUrls
+                .map((u) => u?.trim())
+                .filter((u): u is string => Boolean(u))
+            )
+          );
+          payload.imageUrls = normalizedUrls;
+          payload.imageUrl = normalizedUrls[0] || null;
+        } else if (data.imageUrl !== undefined) {
+          const singleUrl = data.imageUrl?.trim() || null;
+          payload.imageUrl = singleUrl;
+          payload.imageUrls = singleUrl ? [singleUrl] : [];
+        }
         if (data.category !== undefined) payload.category = data.category as any;
+        if (data.expenseType !== undefined) payload.expenseType = data.expenseType as any;
         if (data.manufacturer !== undefined) payload.manufacturer = data.manufacturer?.trim() || null;
         if (data.modelNumber !== undefined) payload.modelNumber = data.modelNumber?.trim() || null;
         if (data.serialNumber !== undefined) payload.serialNumber = data.serialNumber?.trim() || null;

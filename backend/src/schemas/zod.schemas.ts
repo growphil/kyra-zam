@@ -993,6 +993,8 @@ export const CompanyAssetCreateSchema = z.object({
   assetTag: z.string().min(1, "Asset Tag / Unique ID is required").max(100),
   name: z.string().min(1, "Asset Name is required").max(200),
   description: z.string().optional().nullable(),
+  imageUrl: z.string().optional().nullable(),
+  imageUrls: z.array(z.string()).optional().default([]),
   category: z.enum([
     "MACHINERY",
     "TESTING_EQUIPMENT",
@@ -1004,6 +1006,7 @@ export const CompanyAssetCreateSchema = z.object({
     "FACILITY",
     "OTHER"
   ]).default("OTHER"),
+  expenseType: z.enum(["CAPEX", "OPEX"]).default("CAPEX"),
   manufacturer: z.string().optional().nullable(),
   modelNumber: z.string().optional().nullable(),
   serialNumber: z.string().optional().nullable(),
@@ -1046,6 +1049,8 @@ export const CompanyAssetUpdateSchema = z.object({
   assetTag: z.string().min(1).max(100).optional(),
   name: z.string().min(1).max(200).optional(),
   description: z.string().optional().nullable(),
+  imageUrl: z.string().optional().nullable(),
+  imageUrls: z.array(z.string()).optional(),
   category: z.enum([
     "MACHINERY",
     "TESTING_EQUIPMENT",
@@ -1057,6 +1062,7 @@ export const CompanyAssetUpdateSchema = z.object({
     "FACILITY",
     "OTHER"
   ]).optional(),
+  expenseType: z.enum(["CAPEX", "OPEX"]).optional(),
   manufacturer: z.string().optional().nullable(),
   modelNumber: z.string().optional().nullable(),
   serialNumber: z.string().optional().nullable(),

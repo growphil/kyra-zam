@@ -2502,6 +2502,11 @@ enum AssetCategory {
   OTHER
 }
 
+enum AssetExpenseType {
+  CAPEX
+  OPEX
+}
+
 enum AssetStatus {
   OPERATIONAL
   IN_USE
@@ -2526,7 +2531,10 @@ model CompanyAsset {
   assetTag                String                  @unique // Unique Asset Identifier, e.g. AST-2026-0001
   name                    String
   description             String?
+  imageUrl                String?                 // Primary/cover asset photograph URL (S3 or local upload)
+  imageUrls               String[]                @default([]) // Multiple asset photographs gallery (S3 or local uploads)
   category                AssetCategory           @default(OTHER)
+  expenseType             AssetExpenseType        @default(CAPEX) // CAPEX (Capital Expenditure) or OPEX (Operating Expenditure)
   
   // Make & Model details
   manufacturer            String?
@@ -2578,6 +2586,7 @@ model CompanyAsset {
 
   @@index([assetTag])
   @@index([category])
+  @@index([expenseType])
   @@index([status])
   @@index([assignedToUserId])
   @@index([warehouseId])
