@@ -1,7 +1,12 @@
 import { FastifyInstance } from "fastify";
+import path from "path";
+import fs from "fs";
+import { v4 as uuidv4 } from "uuid";
 import { prisma } from "../prisma";
 import { requireRoles } from "../middleware/rbac";
 import { wsManager } from "../websocket/manager";
+import { StorageService } from "../services/storage.service";
+import { MediaCategory, MediaVisibility, MediaUploadStatus } from "../types/media.types";
 import {
   InvoiceOrderCreateSchema,
   InvoiceOrderVerificationSchema,
@@ -114,7 +119,7 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
     preHandler: [
       requireRoles(
         "SUPERADMIN",
-        "ADMIN"
+        "ULTRA_ADMIN"
       ),
     ],
   };
@@ -242,8 +247,12 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
   // 2. GET /invoice-orders/pending-inventory (Inventory Queue)
   // -------------------------------------------------------------
   fastify.get("/pending-inventory", ioVerifyHandler, async (request, reply) => {
+    // Only show Invoice Orders that have been APPROVED by Super Admin and are waiting for physical inventory verification
     const list = await prisma.invoiceOrder.findMany({
-      where: { status: { in: ["PENDING_INVENTORY", "CORRECTION_REQUIRED", "DRAFT"] } },
+      where: {
+        status: "PENDING_INVENTORY",
+        adminApprovedAt: { not: null },
+      },
       orderBy: { createdAt: "desc" },
       include: {
         vendor: true,
@@ -265,20 +274,31 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
   });
 
   // -------------------------------------------------------------
-  // 3. GET /invoice-orders/pending-approval (Admin Queue)
+  // 3. GET /invoice-orders/pending-approval (Super Admin Invoice Verify Queue)
   // -------------------------------------------------------------
   fastify.get("/pending-approval", ioApproveHandler, async (request, reply) => {
     const list = await prisma.invoiceOrder.findMany({
       where: {
         status: { in: ["PENDING_ADMIN_APPROVAL", "INVENTORY_VERIFIED"] },
       },
-      orderBy: { createdAt: "asc" },
+      orderBy: { createdAt: "desc" },
       include: {
-        vendor: { select: { id: true, name: true } },
+        vendor: { select: { id: true, name: true, phone: true, email: true } },
         purchaseOrder: { select: { id: true, poNumber: true, grandTotal: true, currency: true } },
-        createdBy: { select: { id: true, name: true } },
+        createdBy: { select: { id: true, name: true, email: true } },
         inventoryVerifiedBy: { select: { id: true, name: true } },
-        _count: { select: { items: true, documents: true } },
+        items: {
+          include: {
+            product: { select: { id: true, name: true, partNumber: true } },
+            material: { select: { id: true, name: true, sku: true, materialType: true } },
+          },
+          orderBy: { id: "asc" },
+        },
+        documents: {
+          include: { uploadedBy: { select: { id: true, name: true } } },
+          orderBy: { uploadedAt: "desc" },
+        },
+        _count: { select: { items: true, documents: true, payments: true } },
       },
     });
     return { count: list.length, items: list };
@@ -443,18 +463,19 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
     const addCharges = data.additionalCharges || 0;
     const computedGrandTotal = computedSubtotal + computedTax + addCharges;
 
-    // Determine initial status based on creator role & submitNow flag
-    // OPTION A: Admin creates IO & submits -> PENDING_INVENTORY (for Inventory Manager verification)
-    // OPTION B: Inventory Manager creates IO & submits -> PENDING_ADMIN_APPROVAL (for Admin approval)
+    // Supplier Tax Invoice Attachment is mandatory on submit for Admin / Inventory Manager / Purchase Manager; optional for Super Admin / Ultra Admin
+    const isSubmitterSuperAdmin =
+      actor.roles.includes("SUPERADMIN") || actor.roles.includes("ULTRA_ADMIN");
+    if (data.submitNow && !isSubmitterSuperAdmin && (!data.documents || data.documents.length === 0)) {
+      return reply.status(400).send({
+        error: "Supplier Tax Invoice Attachment is mandatory before submitting for verification.",
+      });
+    }
+
+    // All submitted Invoice Orders go to PENDING_ADMIN_APPROVAL first so Super Admin approves before Inventory Verification
     let initialStatus: any = "DRAFT";
     if (data.submitNow) {
-      if (isAdmin) {
-        initialStatus = "PENDING_INVENTORY";
-      } else if (isInvManager) {
-        initialStatus = "PENDING_ADMIN_APPROVAL";
-      } else {
-        initialStatus = "PENDING_ADMIN_APPROVAL";
-      }
+      initialStatus = "PENDING_ADMIN_APPROVAL";
     }
 
     const ioNumber = await generateIONumber();
@@ -473,6 +494,15 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
       });
     }
 
+    // Pricing basis: default to AS_PER_CUSTOMS; ADMIN, SUPERADMIN, and ULTRA_ADMIN can switch to AS_PER_PRICE
+    const canChooseAsPerPrice =
+      actor.roles.includes("ADMIN") ||
+      actor.roles.includes("SUPERADMIN") ||
+      actor.roles.includes("ULTRA_ADMIN");
+    const effectivePricingBasis = canChooseAsPerPrice
+      ? (data.pricingBasis || "AS_PER_CUSTOMS")
+      : "AS_PER_CUSTOMS";
+
     // Execute atomic creation transaction
     const createdIO = await prisma.$transaction(async (tx) => {
       const newIO = await tx.invoiceOrder.create({
@@ -483,6 +513,7 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
           vendorId: data.vendorId,
           supplierInvoiceNumber: data.supplierInvoiceNumber.trim(),
           invoiceType: data.invoiceType as any,
+          pricingBasis: effectivePricingBasis as any,
           invoiceDate: data.invoiceDate ? new Date(data.invoiceDate) : new Date(),
           currency: data.currency || po?.currency || "INR",
           subtotal: computedSubtotal,
@@ -640,10 +671,22 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
       return reply.status(404).send({ error: "Invoice Order not found" });
     }
 
-    // Only allow editing if in DRAFT or CORRECTION_REQUIRED status
-    if (!["DRAFT", "CORRECTION_REQUIRED"].includes(existing.status)) {
+    // Freeze Guard: Once Inventory Verification & Stock Posting are completed, NO ONE (including Super Admin) can edit
+    if (existing.inventoryVerifiedAt || ["STOCKED", "CLOSED"].includes(existing.status)) {
       return reply.status(400).send({
-        error: `Cannot modify Invoice Order ${existing.ioNumber} in status "${existing.status}". Only DRAFT or CORRECTION_REQUIRED orders can be changed.`,
+        error: `Invoice Order ${existing.ioNumber} is frozen because Inventory Verification & Stock Posting are completed. No further edits are allowed.`,
+      });
+    }
+
+    const isEditorSuperAdmin =
+      actor.roles.includes("SUPERADMIN") || actor.roles.includes("ULTRA_ADMIN");
+    const allowedEditStatuses = isEditorSuperAdmin
+      ? ["DRAFT", "CORRECTION_REQUIRED", "PENDING_ADMIN_APPROVAL", "PENDING_INVENTORY"]
+      : ["DRAFT", "CORRECTION_REQUIRED"];
+
+    if (!allowedEditStatuses.includes(existing.status)) {
+      return reply.status(400).send({
+        error: `Cannot modify Invoice Order ${existing.ioNumber} in status "${existing.status}".`,
       });
     }
 
@@ -731,17 +774,27 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
     const addCharges = data.additionalCharges || 0;
     const computedGrandTotal = computedSubtotal + computedTax + addCharges;
 
-    // Determine status transition
-    let newStatus: any = existing.status;
-    if (data.submitNow) {
-      if (isAdmin) {
-        newStatus = "PENDING_INVENTORY";
-      } else if (isInvManager) {
-        newStatus = "PENDING_ADMIN_APPROVAL";
-      } else {
-        newStatus = "PENDING_ADMIN_APPROVAL";
-      }
+    // Supplier Tax Invoice Attachment is mandatory on submit for non-SuperAdmin roles
+    const totalDocsCount = (existing.documents?.length || 0) + (data.documents?.length || 0);
+    if (data.submitNow && !isEditorSuperAdmin && totalDocsCount === 0) {
+      return reply.status(400).send({
+        error: "Supplier Tax Invoice Attachment is mandatory before submitting for verification.",
+      });
     }
+
+    // Determine status transition (submitted drafts always go to PENDING_ADMIN_APPROVAL for Super Admin approval first)
+    let newStatus: any = existing.status;
+    if (data.submitNow && ["DRAFT", "CORRECTION_REQUIRED"].includes(existing.status)) {
+      newStatus = "PENDING_ADMIN_APPROVAL";
+    }
+
+    const canEditPricingBasis =
+      actor.roles.includes("ADMIN") ||
+      actor.roles.includes("SUPERADMIN") ||
+      actor.roles.includes("ULTRA_ADMIN");
+    const effectiveEditPricingBasis = canEditPricingBasis
+      ? (data.pricingBasis || (existing as any).pricingBasis || "AS_PER_CUSTOMS")
+      : "AS_PER_CUSTOMS";
 
     const currentPaid = Number(existing.paidAmount || 0);
     const newOutstanding = Math.max(0, computedGrandTotal - currentPaid);
@@ -749,8 +802,17 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
       currentPaid >= computedGrandTotal && computedGrandTotal > 0
         ? "PAID"
         : currentPaid > 0
-        ? "PARTIALLY_PAID"
-        : "UNPAID";
+          ? "PARTIALLY_PAID"
+          : "UNPAID";
+
+    // Preserve verified physical quantities when SuperAdmin updates prices/amounts on an already-verified IO
+    const prevItemsByKey = new Map<string, any>();
+    for (const prevItem of existing.items) {
+      const key = prevItem.productId || prevItem.materialId || prevItem.description;
+      if (key && !prevItemsByKey.has(key)) {
+        prevItemsByKey.set(key, prevItem);
+      }
+    }
 
     // Atomic update transaction
     const updatedIO = await prisma.$transaction(async (tx) => {
@@ -759,27 +821,36 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
         where: { invoiceOrderId: id },
       });
 
-      // 2. Re-create updated item lines
+      // 2. Re-create updated item lines (preserving verified quantities if present)
       await tx.invoiceOrderItem.createMany({
-        data: validatedItems.map((item) => ({
-          invoiceOrderId: id,
-          poItemId: item.poItemId || null,
-          materialId: item.materialId || null,
-          productId: item.productId || null,
-          description: item.description,
-          unit: item.unit || "PCS",
-          invoiceQuantity: item.invoiceQuantity,
-          unitPrice: item.unitPrice,
-          discount: item.discount || 0,
-          taxRate: item.taxRate || 0,
-          taxAmount: item.lineTax,
-          lineTotal: item.lineTotal,
-          batchNumber: item.batchNumber || null,
-          serialNumber: item.serialNumber || null,
-          warehouseId: item.warehouseId || null,
-          warehouseLocationId: item.warehouseLocationId || null,
-          inspectionNotes: item.specification || null,
-        })),
+        data: validatedItems.map((item) => {
+          const matchKey = item.productId || item.materialId || item.description;
+          const prevMatch = matchKey ? prevItemsByKey.get(matchKey) : null;
+          return {
+            invoiceOrderId: id,
+            poItemId: item.poItemId || null,
+            materialId: item.materialId || null,
+            productId: item.productId || null,
+            description: item.description,
+            unit: item.unit || "PCS",
+            invoiceQuantity: item.invoiceQuantity,
+            actualReceivedQuantity: prevMatch?.actualReceivedQuantity ?? 0,
+            acceptedQuantity: prevMatch?.acceptedQuantity ?? 0,
+            rejectedQuantity: prevMatch?.rejectedQuantity ?? 0,
+            damagedQuantity: prevMatch?.damagedQuantity ?? 0,
+            shortageQuantity: prevMatch?.shortageQuantity ?? 0,
+            unitPrice: item.unitPrice,
+            discount: item.discount || 0,
+            taxRate: item.taxRate || 0,
+            taxAmount: item.lineTax,
+            lineTotal: item.lineTotal,
+            batchNumber: item.batchNumber || null,
+            serialNumber: item.serialNumber || null,
+            warehouseId: item.warehouseId || null,
+            warehouseLocationId: item.warehouseLocationId || null,
+            inspectionNotes: item.specification || null,
+          };
+        }),
       });
 
       // 3. Attach any new documents if passed
@@ -810,6 +881,7 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
           vendorId: data.vendorId,
           supplierInvoiceNumber: data.supplierInvoiceNumber.trim(),
           invoiceType: data.invoiceType as any,
+          pricingBasis: effectiveEditPricingBasis as any,
           invoiceDate: data.invoiceDate ? new Date(data.invoiceDate) : existing.invoiceDate,
           currency: data.currency || existing.currency,
           subtotal: computedSubtotal,
@@ -931,8 +1003,19 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
       });
     }
 
-    const isAdmin = actor.roles.includes("ADMIN") || actor.roles.includes("SUPERADMIN");
-    const nextStatus = isAdmin ? "PENDING_INVENTORY" : "PENDING_ADMIN_APPROVAL";
+    const isSubmitRouteSuperAdmin =
+      actor.roles.includes("SUPERADMIN") || actor.roles.includes("ULTRA_ADMIN");
+    if (!isSubmitRouteSuperAdmin) {
+      const attachedDocCount = await prisma.invoiceDocument.count({ where: { invoiceOrderId: id } });
+      if (attachedDocCount === 0) {
+        return reply.status(400).send({
+          error: "Supplier Tax Invoice Attachment is mandatory before submitting for verification.",
+        });
+      }
+    }
+
+    // All submitted Invoice Orders route to Super Admin approval before Inventory Verification
+    const nextStatus = "PENDING_ADMIN_APPROVAL";
 
     const updated = await prisma.$transaction(async (tx) => {
       const doc = await tx.invoiceOrder.update({
@@ -954,21 +1037,12 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
       return doc;
     });
 
-    if (nextStatus === "PENDING_INVENTORY") {
-      await triggerIONotification(
-        null,
-        "INVENTORY_MANAGER",
-        `Invoice Order ${io.ioNumber} submitted for physical verification.`,
-        { ioId: id, ioNumber: io.ioNumber }
-      );
-    } else {
-      await triggerIONotification(
-        null,
-        "ADMIN",
-        `Invoice Order ${io.ioNumber} submitted for Admin authorization.`,
-        { ioId: id, ioNumber: io.ioNumber }
-      );
-    }
+    await triggerIONotification(
+      null,
+      "SUPERADMIN",
+      `Invoice Order ${io.ioNumber} submitted for Super Admin approval before Inventory Verification.`,
+      { ioId: id, ioNumber: io.ioNumber }
+    );
 
     return updated;
   });
@@ -991,9 +1065,9 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
 
     if (!io) return reply.status(404).send({ error: "Invoice Order not found" });
 
-    if (!["PENDING_INVENTORY", "DRAFT", "CORRECTION_REQUIRED", "PENDING_ADMIN_APPROVAL"].includes(io.status)) {
+    if (io.status !== "PENDING_INVENTORY" || !io.adminApprovedAt) {
       return reply.status(400).send({
-        error: `Cannot perform verification on Invoice Order in status "${io.status}".`,
+        error: `Cannot perform inventory verification on Invoice Order in status "${io.status}". Super Admin approval is required before inventory verification.`,
       });
     }
 
@@ -1104,10 +1178,148 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
       });
 
       // Update IO status
-      // If saving draft, preserve current status; if final submission, transition to INVENTORY_VERIFIED / PENDING_ADMIN_APPROVAL
-      let nextStatus = io.status;
+      // Since Super Admin already verified/approved the Invoice Order before Inv Verify,
+      // completing physical verification immediately creates the GRN, posts accepted stock to Inventory,
+      // and freezes the Invoice Order as STOCKED (no QC_PENDING stage).
+      let nextStatus: any = io.status;
+      let createdGrnId: string | undefined = io.goodsReceiptId || undefined;
+      let totalAutoPostedQty = 0;
+
       if (!data.isDraft) {
-        nextStatus = "INVENTORY_VERIFIED";
+        if (io.adminApprovedAt) {
+          // Ensure default warehouse exists
+          let defaultWarehouse = await tx.warehouse.findFirst();
+          if (!defaultWarehouse) {
+            defaultWarehouse = await tx.warehouse.create({
+              data: { name: "Central Warehouse", code: "WH-CENTRAL" },
+            });
+          }
+
+          // 1. Create GoodsReceipt for warehouse traceability if not already created
+          if (!createdGrnId) {
+            const grnNumber = await generateGRNNumber();
+            const warehouseId =
+              data.items.find((i) => i.warehouseId)?.warehouseId ||
+              io.items.find((i) => i.warehouseId)?.warehouseId ||
+              defaultWarehouse.id;
+
+            const grn = await tx.goodsReceipt.create({
+              data: {
+                grnNumber,
+                purchaseOrderId: io.purchaseOrderId || null,
+                vendorId: io.vendorId,
+                warehouseId,
+                receivedById: actor.id,
+                status: "ACCEPTED",
+                notes: `Auto-stocked on Inv Verify for Invoice Order: ${io.ioNumber} (Supplier Inv: ${io.supplierInvoiceNumber})`,
+              },
+            });
+            createdGrnId = grn.id;
+
+            for (const vItem of data.items) {
+              const line = io.items.find((i) => i.id === vItem.itemId)!;
+              await tx.goodsReceiptItem.create({
+                data: {
+                  goodsReceiptId: grn.id,
+                  productId: line.productId || null,
+                  materialId: line.materialId || null,
+                  quantityOrdered: line.invoiceQuantity,
+                  quantityReceived: vItem.actualReceivedQuantity,
+                  quantityAccepted: vItem.acceptedQuantity,
+                  quantityRejected: vItem.rejectedQuantity,
+                  quantityDamaged: vItem.damagedQuantity,
+                  batchNumber: vItem.batchNumber || line.batchNumber || null,
+                  serialNumber: vItem.serialNumber || line.serialNumber || null,
+                  inspectionStatus: vItem.acceptedQuantity > 0 ? "PASSED" : "FAILED",
+                  notes: vItem.inspectionNotes || line.inspectionNotes || null,
+                },
+              });
+            }
+          }
+
+          // 2. Automatically post accepted quantities directly into Material Stock & Inventory Ledger
+          for (const vItem of data.items) {
+            const line = io.items.find((i) => i.id === vItem.itemId)!;
+            const eligibleQty = vItem.acceptedQuantity;
+            if (eligibleQty <= 0) continue;
+
+            const targetMaterialId = line.materialId || (line.product as any)?.materialId;
+            const targetWarehouseId = vItem.warehouseId || line.warehouseId || defaultWarehouse.id;
+            const targetLocationId = vItem.warehouseLocationId || line.warehouseLocationId || null;
+
+            if (targetMaterialId) {
+              const mat = await tx.material.findUnique({ where: { id: targetMaterialId } });
+              if (mat) {
+                const newQty = mat.quantity + eligibleQty;
+                await tx.material.update({
+                  where: { id: targetMaterialId },
+                  data: {
+                    quantity: newQty,
+                    totalValue: Number((newQty * (mat.unitPrice || 0)).toFixed(2)),
+                    lastRestock: new Date(),
+                  },
+                });
+
+                if (targetLocationId) {
+                  await tx.materialLocationBalance.upsert({
+                    where: {
+                      materialId_warehouseId_locationId: {
+                        materialId: targetMaterialId,
+                        warehouseId: targetWarehouseId,
+                        locationId: targetLocationId,
+                      },
+                    },
+                    create: {
+                      materialId: targetMaterialId,
+                      warehouseId: targetWarehouseId,
+                      locationId: targetLocationId,
+                      quantity: eligibleQty,
+                    },
+                    update: {
+                      quantity: { increment: eligibleQty },
+                    },
+                  });
+                }
+
+                await tx.stockMovement.create({
+                  data: {
+                    materialId: targetMaterialId,
+                    quantity: eligibleQty,
+                    movementType: "RECEIPT",
+                    source: "INVOICE_ORDER",
+                    referenceId: io.id,
+                    warehouseId: targetWarehouseId,
+                    locationId: targetLocationId,
+                    userId: actor.id,
+                    reason: `Inv Verify Auto-Stocking: ${io.ioNumber} (Inv: ${io.supplierInvoiceNumber})`,
+                  },
+                });
+
+                totalAutoPostedQty += eligibleQty;
+              }
+            }
+
+            if (line.poItemId) {
+              const poItem = await tx.purchaseOrderItem.findUnique({ where: { id: line.poItemId } });
+              if (poItem) {
+                const newQtyRecv = poItem.quantityReceived + eligibleQty;
+                const newPending = Math.max(0, poItem.quantityOrdered - newQtyRecv - poItem.quantityCancelled);
+                await tx.purchaseOrderItem.update({
+                  where: { id: poItem.id },
+                  data: {
+                    quantityReceived: newQtyRecv,
+                    quantityPending: newPending,
+                    ...(vItem.batchNumber ? { batchNumber: vItem.batchNumber } : {}),
+                  },
+                });
+              }
+            }
+          }
+
+          nextStatus = "STOCKED";
+        } else {
+          nextStatus = "INVENTORY_VERIFIED";
+        }
       }
 
       const updated = await tx.invoiceOrder.update({
@@ -1116,8 +1328,27 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
           status: nextStatus as any,
           inventoryVerifiedById: actor.id,
           inventoryVerifiedAt: data.isDraft ? undefined : new Date(),
+          ...(createdGrnId ? { goodsReceiptId: createdGrnId } : {}),
         },
       });
+
+      if (!data.isDraft && nextStatus === "STOCKED") {
+        await tx.auditLog.create({
+          data: {
+            entityType: "invoice_order",
+            entityId: id,
+            actorId: actor.id,
+            action: "INVOICE_ORDER_VERIFIED_AND_STOCKED",
+            prevStatus: io.status,
+            newStatus: "STOCKED",
+            metadata: {
+              totalAutoPostedQty,
+              goodsReceiptId: createdGrnId,
+              frozen: true,
+            },
+          },
+        });
+      }
 
       await tx.auditLog.create({
         data: {
@@ -1180,29 +1411,123 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
       });
     }
 
-    // Must be verified or in pending approval state
-    const ALLOWED_APPROVE_STATES = ["INVENTORY_VERIFIED", "PENDING_ADMIN_APPROVAL"];
+    // Must be in pending approval (new flow: before inventory verification) or inventory verified (legacy)
+    const ALLOWED_APPROVE_STATES = ["PENDING_ADMIN_APPROVAL", "INVENTORY_VERIFIED"];
     if (!ALLOWED_APPROVE_STATES.includes(io.status)) {
       return reply.status(400).send({
-        error: `Cannot approve Invoice Order in status "${io.status}". Physical verification by Inventory Manager must be completed before Admin approval.`,
+        error: `Cannot approve Invoice Order in status "${io.status}".`,
       });
     }
 
-    // Determine QTZ vs NQZ classification across items
-    let hasQTZ = false;
+    const canApprovePricingBasis =
+      actor.roles.includes("ADMIN") ||
+      actor.roles.includes("SUPERADMIN") ||
+      actor.roles.includes("ULTRA_ADMIN");
+    const finalPricingBasis =
+      canApprovePricingBasis && data.pricingBasis
+        ? data.pricingBasis
+        : (io as any).pricingBasis || "AS_PER_CUSTOMS";
+
+    // Optional Payment Terms & Settlement Details set by Super Admin during approval
+    const settlementUpdate: any = {};
+    const approvalPaidDelta =
+      data.paymentMode && data.paymentMode !== "CREDIT"
+        ? Number(data.paidAmount ?? (data.paymentMode === "PAID" ? Number(io.grandTotal) : 0))
+        : 0;
+
+    if (data.paymentMode) {
+      const currentPaid = Number(io.paidAmount || 0);
+      const nextPaid = currentPaid + Math.max(0, approvalPaidDelta);
+      const grandTotalNum = Number(io.grandTotal || 0);
+      const nextOutstanding = Math.max(0, grandTotalNum - nextPaid);
+      const nextPaymentStatus =
+        nextPaid >= grandTotalNum && grandTotalNum > 0
+          ? "PAID"
+          : nextPaid > 0
+          ? "PARTIALLY_PAID"
+          : "UNPAID";
+
+      settlementUpdate.paymentMode = data.paymentMode as any;
+      if (data.paymentMethod) settlementUpdate.paymentMethod = data.paymentMethod;
+      settlementUpdate.paidAmount = nextPaid;
+      settlementUpdate.outstandingAmount = nextOutstanding;
+      settlementUpdate.paymentStatus = nextPaymentStatus;
+    }
+
+    // NEW FLOW: If Invoice Order has NOT been physically verified yet (PENDING_ADMIN_APPROVAL),
+    // Super Admin approves it first and sends it to PENDING_INVENTORY so it appears in /procurement/invoice-orders/verification.
+    if (io.status === "PENDING_ADMIN_APPROVAL" && !io.inventoryVerifiedAt) {
+      const approvedForVerification = await prisma.$transaction(async (tx) => {
+        await tx.invoiceOrderApproval.create({
+          data: {
+            invoiceOrderId: id,
+            approvedById: actor.id,
+            approvalStatus: "APPROVED",
+            remarks: data.remarks || "Approved by Super Admin for Inventory Verification",
+          },
+        });
+
+        if (approvalPaidDelta > 0) {
+          await tx.invoicePayment.create({
+            data: {
+              invoiceOrderId: id,
+              amount: approvalPaidDelta,
+              paymentMethod: data.paymentMethod || "BANK_TRANSFER",
+              paymentDate: new Date(),
+              paymentReference: data.paymentReference?.trim() || null,
+              notes: "Recorded by Super Admin during Invoice Order approval",
+              recordedById: actor.id,
+            },
+          });
+        }
+
+        const updated = await tx.invoiceOrder.update({
+          where: { id },
+          data: {
+            status: "PENDING_INVENTORY",
+            pricingBasis: finalPricingBasis as any,
+            ...settlementUpdate,
+            adminApprovedById: actor.id,
+            adminApprovedAt: new Date(),
+          },
+        });
+
+        await tx.auditLog.create({
+          data: {
+            entityType: "invoice_order",
+            entityId: id,
+            actorId: actor.id,
+            action: "INVOICE_ORDER_APPROVED_FOR_VERIFICATION",
+            prevStatus: io.status,
+            newStatus: "PENDING_INVENTORY",
+            metadata: {
+              pricingBasis: finalPricingBasis,
+              remarks: data.remarks,
+            },
+          },
+        });
+
+        return updated;
+      });
+
+      await triggerIONotification(
+        null,
+        "INVENTORY_MANAGER",
+        `Invoice Order ${io.ioNumber} has been APPROVED by Super Admin and is now ready for Inventory Verification.`
+      );
+
+      return approvedForVerification;
+    }
+
+    // LEGACY FLOW (already verified): Move straight to APPROVED (no QC_PENDING)
+    const hasQTZ = false;
     let totalAccepted = 0;
 
     for (const item of io.items) {
       totalAccepted += item.acceptedQuantity;
-      const matType = item.material?.materialType || item.product?.material?.materialType || "NQZ";
-      if (matType === "QTZ") {
-        hasQTZ = true;
-      }
     }
 
-    // If QTZ: moves to QC_PENDING (quarantined; cannot post to usable stock until QC passes)
-    // If NQZ: moves to APPROVED / READY_TO_STOCK
-    const nextStatus = hasQTZ ? "QC_PENDING" : "APPROVED";
+    const nextStatus = "APPROVED";
 
     const approvedIO = await prisma.$transaction(async (tx) => {
       // 1. Create or link GoodsReceipt for warehouse traceability
@@ -1255,11 +1580,21 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
         },
       });
 
+      const canApprovePricingBasis =
+        actor.roles.includes("ADMIN") ||
+        actor.roles.includes("SUPERADMIN") ||
+        actor.roles.includes("ULTRA_ADMIN");
+      const finalPricingBasis =
+        canApprovePricingBasis && data.pricingBasis
+          ? data.pricingBasis
+          : (io as any).pricingBasis || "AS_PER_CUSTOMS";
+
       // 3. Update IO record
       const updated = await tx.invoiceOrder.update({
         where: { id },
         data: {
           status: nextStatus as any,
+          pricingBasis: finalPricingBasis as any,
           adminApprovedById: actor.id,
           adminApprovedAt: new Date(),
           goodsReceiptId: grn.id,
@@ -1676,6 +2011,93 @@ export async function invoiceOrderRoutes(fastify: FastifyInstance) {
     );
 
     return updated;
+  });
+
+  // -------------------------------------------------------------
+  // 0. POST /invoice-orders/upload-document (Upload Supplier Tax Invoice: PDF, JPG, JPEG, PNG, WEBP)
+  // -------------------------------------------------------------
+  fastify.post("/upload-document", ioCreateHandler, async (request, reply) => {
+    const data = await request.file();
+    if (!data) {
+      return reply.status(400).send({ error: "No file uploaded" });
+    }
+
+    const originalName = data.filename || "supplier-invoice.pdf";
+    const ext = path.extname(originalName).toLowerCase();
+    const allowedExt = [".pdf", ".jpg", ".jpeg", ".png", ".webp"];
+    if (!allowedExt.includes(ext)) {
+      return reply.status(400).send({
+        error: `Unsupported file format "${ext}". Allowed formats: PDF, JPG, JPEG, PNG, WEBP.`
+      });
+    }
+
+    const buffer = await data.toBuffer();
+    const maxSizeBytes = 15 * 1024 * 1024; // 15MB
+    if (buffer.length > maxSizeBytes) {
+      return reply.status(400).send({
+        error: "File size exceeds the 15MB limit."
+      });
+    }
+
+    const actor = request.user as { id: string };
+    const uniqueFileName = `io-doc-${uuidv4()}${ext}`;
+    const mimeType =
+      data.mimetype ||
+      (ext === ".pdf"
+        ? "application/pdf"
+        : ext === ".png"
+          ? "image/png"
+          : ext === ".webp"
+            ? "image/webp"
+            : "image/jpeg");
+
+    // Prefer AWS S3 when STORAGE_DRIVER=s3 is active; fall back to local public uploads in dev
+    if ((process.env.STORAGE_DRIVER || "").toLowerCase() === "s3") {
+      try {
+        const objectKey = `kyra-zam/procurement/invoice-orders/${uniqueFileName}`;
+        await StorageService.uploadBuffer(buffer, objectKey, mimeType, { originalName });
+        const media = await prisma.mediaAsset.create({
+          data: {
+            objectKey,
+            bucket: StorageService.getBucketName(),
+            originalName,
+            mimeType,
+            fileExtension: ext,
+            fileSize: buffer.length,
+            category: MediaCategory.PROCUREMENT_INVOICE_ORDER,
+            visibility: MediaVisibility.PRIVATE,
+            status: MediaUploadStatus.COMPLETED,
+            entityType: "invoice_order",
+            uploadedById: actor.id
+          }
+        });
+        return {
+          url: `/media/${media.id}/file`,
+          mediaId: media.id,
+          fileName: originalName,
+          mimeType,
+          fileSize: buffer.length,
+          storageDriver: "s3"
+        };
+      } catch (s3Err: any) {
+        console.warn("S3 invoice order document upload unavailable, falling back to local uploads:", s3Err?.message || s3Err);
+      }
+    }
+
+    const uploadDir = path.join(process.cwd(), "public", "uploads", "invoice-orders");
+    if (!fs.existsSync(uploadDir)) {
+      fs.mkdirSync(uploadDir, { recursive: true });
+    }
+    const targetPath = path.join(uploadDir, uniqueFileName);
+    fs.writeFileSync(targetPath, buffer);
+
+    return {
+      url: `/public/uploads/invoice-orders/${uniqueFileName}`,
+      fileName: originalName,
+      mimeType,
+      fileSize: buffer.length,
+      storageDriver: "local"
+    };
   });
 
   // -------------------------------------------------------------

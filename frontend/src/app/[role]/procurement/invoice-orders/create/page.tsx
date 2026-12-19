@@ -2,6 +2,7 @@
 
 import { useState, useEffect, useMemo, useRef } from "react";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
+import { useSession } from "next-auth/react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import api, { getMediaUrl } from "@/lib/api";
 import { toast } from "sonner";
@@ -98,8 +99,18 @@ export default function CreateInvoiceOrderPage() {
   const params = useParams();
   const router = useRouter();
   const searchParams = useSearchParams();
+  const { data: session } = useSession();
   const roleSlug = (params?.role as string) || "admin";
   const queryClient = useQueryClient();
+  const currentUserRoles: string[] = (session?.user as any)?.roles || [];
+  const isSuperAdminOnly =
+    currentUserRoles.includes("SUPERADMIN") ||
+    currentUserRoles.includes("ULTRA_ADMIN") ||
+    roleSlug === "superadmin";
+  const canSelectAsPerPrice =
+    isSuperAdminOnly ||
+    currentUserRoles.includes("ADMIN") ||
+    roleSlug === "admin";
 
   const poIdFromUrl = searchParams.get("poId") || "";
   const editId = searchParams.get("edit") || searchParams.get("id") || "";
@@ -122,13 +133,22 @@ export default function CreateInvoiceOrderPage() {
     enabled: Boolean(editId)
   });
 
-  // Guard: redirect if order is not in editable status
+  // Guard: redirect if order is frozen (Inv Verify completed / STOCKED) or not in editable status
   useEffect(() => {
-    if (editData && !["DRAFT", "CORRECTION_REQUIRED"].includes(editData.status)) {
+    if (!editData) return;
+    if (editData.inventoryVerifiedAt || ["STOCKED", "CLOSED"].includes(editData.status)) {
+      toast.error(`Invoice Order ${editData.ioNumber} is frozen (Inventory Verification & Stocking completed) and cannot be edited.`);
+      router.replace(`/${roleSlug}/procurement/invoice-orders/${editId}`);
+      return;
+    }
+    const allowedStatuses = isSuperAdminOnly
+      ? ["DRAFT", "CORRECTION_REQUIRED", "PENDING_ADMIN_APPROVAL", "PENDING_INVENTORY"]
+      : ["DRAFT", "CORRECTION_REQUIRED"];
+    if (!allowedStatuses.includes(editData.status)) {
       toast.error(`Invoice Order ${editData.ioNumber} is in status "${editData.status}" and cannot be edited.`);
       router.replace(`/${roleSlug}/procurement/invoice-orders/${editId}`);
     }
-  }, [editData, roleSlug, router, editId]);
+  }, [editData, roleSlug, router, editId, isSuperAdminOnly]);
 
   // Form State
   const [purchaseOrderId, setPurchaseOrderId] = useState(poIdFromUrl);
@@ -138,6 +158,8 @@ export default function CreateInvoiceOrderPage() {
   const [selectedVendor, setSelectedVendor] = useState<any | null>(null);
   const [supplierInvoiceNumber, setSupplierInvoiceNumber] = useState("");
   const [invoiceType, setInvoiceType] = useState<"FINAL_TAX_INVOICE" | "PROFORMA" | "CREDIT_NOTE" | "DEBIT_NOTE">("FINAL_TAX_INVOICE");
+  const [pricingBasis, setPricingBasis] = useState<"AS_PER_CUSTOMS" | "AS_PER_PRICE">("AS_PER_CUSTOMS");
+  const [isConfirmAsPerPriceOpen, setIsConfirmAsPerPriceOpen] = useState(false);
   const [invoiceDate, setInvoiceDate] = useState(() => new Date().toISOString().split("T")[0]);
   const [currency, setCurrency] = useState("INR");
   const [paymentMode, setPaymentMode] = useState<"CREDIT" | "PAID" | "PARTIALLY_PAID">("CREDIT");
@@ -164,6 +186,9 @@ export default function CreateInvoiceOrderPage() {
       }
       if (editData.invoiceType) {
         setInvoiceType(editData.invoiceType);
+      }
+      if (editData.pricingBasis) {
+        setPricingBasis(editData.pricingBasis);
       }
       if (editData.invoiceDate) {
         try {
@@ -882,7 +907,7 @@ export default function CreateInvoiceOrderPage() {
 
         setItems((prev) => [...prev, newItem]);
         toast.success(
-          isExisting 
+          isExisting
             ? `Reused registered product "${prod.name}" (${prod.uin})`
             : `Product "${prod.name}" registered, saved to Factory Material SKUs (${prod.partNumber}), and added to Invoice Order`
         );
@@ -908,16 +933,16 @@ export default function CreateInvoiceOrderPage() {
           prev.map((it) =>
             it.productId === updated.id
               ? {
-                  ...it,
-                  name: updated.name,
-                  partNumber: updated.partNumber,
-                  brand: updated.brand,
-                  productUin: updated.uin,
-                  category: updated.category,
-                  unit: updated.unit || it.unit,
-                  imageUrl: updated.imageUrl || undefined,
-                  specification: updated.technicalSpecs || it.specification
-                }
+                ...it,
+                name: updated.name,
+                partNumber: updated.partNumber,
+                brand: updated.brand,
+                productUin: updated.uin,
+                category: updated.category,
+                unit: updated.unit || it.unit,
+                imageUrl: updated.imageUrl || undefined,
+                specification: updated.technicalSpecs || it.specification
+              }
               : it
           )
         );
@@ -1172,17 +1197,31 @@ export default function CreateInvoiceOrderPage() {
     };
   }, [items, additionalCharges]);
 
-  // Document upload handler
+  // Document upload handler (supports PDF, PNG, JPG, JPEG, WEBP up to 15MB)
   const handleFileUpload = async (e: React.ChangeEvent<HTMLInputElement>, docType: string) => {
     const file = e.target.files?.[0];
     if (!file) return;
+
+    const lowerName = file.name.toLowerCase();
+    const allowedExt = [".pdf", ".png", ".jpg", ".jpeg", ".webp"];
+    const allowedMimes = ["application/pdf", "image/png", "image/jpeg", "image/jpg", "image/webp"];
+    if (!allowedExt.some((ext) => lowerName.endsWith(ext)) && !allowedMimes.includes(file.type.toLowerCase())) {
+      toast.error("Unsupported file format. Allowed: PDF, PNG, JPG, JPEG, WEBP.");
+      e.target.value = "";
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      toast.error("File size exceeds 15MB limit.");
+      e.target.value = "";
+      return;
+    }
 
     setIsUploadingDoc(true);
     try {
       const formData = new FormData();
       formData.append("file", file);
 
-      const res = await api.post("/crm/procurement/products/upload-image", formData, {
+      const res = await api.post("/crm/procurement/invoice-orders/upload-document", formData, {
         headers: { "Content-Type": "multipart/form-data" }
       });
 
@@ -1190,10 +1229,10 @@ export default function CreateInvoiceOrderPage() {
         setDocuments((prev) => [
           ...prev,
           {
-            fileName: file.name,
+            fileName: res.data.fileName || file.name,
             fileReference: res.data.url,
-            fileSize: file.size,
-            fileType: file.type,
+            fileSize: res.data.fileSize || file.size,
+            fileType: res.data.mimeType || file.type || (lowerName.endsWith(".pdf") ? "application/pdf" : "image/jpeg"),
             documentType: docType
           }
         ]);
@@ -1203,17 +1242,21 @@ export default function CreateInvoiceOrderPage() {
       toast.error(err.response?.data?.error || "Failed to upload file");
     } finally {
       setIsUploadingDoc(false);
+      e.target.value = "";
     }
   };
 
   // Create Mutation
   const createIOMutation = useMutation({
-    mutationFn: (submitNow: boolean) => {
+    mutationFn: async (submitNow: boolean) => {
       const isDirectMode = purchaseOrderId === "DIRECT" || purchaseOrderId === "NONE" || !purchaseOrderId;
       if (!isDirectMode && !purchaseOrderId) throw new Error("Purchase Order reference is required");
       if (!selectedVendor?.id) throw new Error("Vendor is required. Please select a vendor.");
       if (!supplierInvoiceNumber.trim()) throw new Error("Vendor's Invoice Number is required");
       if (items.length === 0) throw new Error("At least one item line is required in the Invoice Order");
+      if (submitNow && !isSuperAdminOnly && documents.length === 0) {
+        throw new Error("Supplier Tax Invoice Attachment is mandatory before submitting for verification.");
+      }
 
       const payload: any = {
         purchaseOrderId: isDirectMode ? null : purchaseOrderId,
@@ -1221,11 +1264,12 @@ export default function CreateInvoiceOrderPage() {
         vendorId: selectedVendor.id,
         supplierInvoiceNumber: supplierInvoiceNumber.trim(),
         invoiceType,
+        pricingBasis: canSelectAsPerPrice ? pricingBasis : "AS_PER_CUSTOMS",
         invoiceDate,
         currency,
         additionalCharges: calculations.addCharges,
-        paymentMode,
-        paymentMethod: paymentMode !== "CREDIT" ? paymentMethod : undefined,
+        paymentMode: isSuperAdminOnly ? paymentMode : "CREDIT",
+        paymentMethod: isSuperAdminOnly && paymentMode !== "CREDIT" ? paymentMethod : undefined,
         remarks: remarks.trim() || undefined,
         submitNow,
         items: items.map((it) => ({
@@ -1245,7 +1289,7 @@ export default function CreateInvoiceOrderPage() {
         documents
       };
 
-      if ((paymentMode === "PAID" || paymentMode === "PARTIALLY_PAID") && initialPaymentAmount > 0) {
+      if (isSuperAdminOnly && (paymentMode === "PAID" || paymentMode === "PARTIALLY_PAID") && initialPaymentAmount > 0) {
         payload.initialPayment = {
           amount: Number(initialPaymentAmount),
           paymentMethod,
@@ -1255,12 +1299,25 @@ export default function CreateInvoiceOrderPage() {
       }
 
       if (isEditMode) {
-        return api.put(`/crm/procurement/invoice-orders/${editId}`, payload);
+        const putRes = await api.put(`/crm/procurement/invoice-orders/${editId}`, payload);
+        if (isSuperAdminOnly && editData?.status === "PENDING_ADMIN_APPROVAL" && submitNow) {
+          await api.post(`/crm/procurement/invoice-orders/${editId}/approve`, {
+            pricingBasis,
+            paymentMode,
+            paymentMethod: paymentMode !== "CREDIT" ? paymentMethod : undefined,
+            paidAmount: paymentMode !== "CREDIT" ? Number(initialPaymentAmount || 0) : 0,
+            paymentReference: paymentMode !== "CREDIT" ? paymentReference.trim() || undefined : undefined,
+            remarks: remarks.trim() || "Verified by Super Admin",
+          });
+        }
+        return putRes;
       }
       return api.post("/crm/procurement/invoice-orders", payload);
     },
     onSuccess: (res, submitNow) => {
       queryClient.invalidateQueries({ queryKey: ["procurement-io-list"] });
+      queryClient.invalidateQueries({ queryKey: ["procurement-io-superadmin-verify-queue"] });
+      queryClient.invalidateQueries({ queryKey: ["procurement-io-pending-inventory"] });
       if (editId) {
         queryClient.invalidateQueries({ queryKey: ["procurement-io-detail", editId] });
       }
@@ -1338,18 +1395,16 @@ export default function CreateInvoiceOrderPage() {
         <button
           type="button"
           onClick={() => setActiveTab("details")}
-          className={`flex-1 flex items-center justify-center gap-2.5 py-3 px-4 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-            activeTab === "details"
-              ? "bg-[#0878F9] text-white shadow-xs"
-              : "text-[#526B91] hover:text-[#0B2148] hover:bg-[#F4F9FF]"
-          }`}
+          className={`flex-1 flex items-center justify-center gap-2.5 py-3 px-4 rounded-xl text-xs font-bold transition-all cursor-pointer ${activeTab === "details"
+            ? "bg-[#0878F9] text-white shadow-xs"
+            : "text-[#526B91] hover:text-[#0B2148] hover:bg-[#F4F9FF]"
+            }`}
         >
           <FileText className="w-4 h-4" />
           <span>1. Order & Invoice Details</span>
-          {supplierInvoiceNumber && selectedVendor && (
-            <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono ${
-              activeTab === "details" ? "bg-white/20 text-white" : "bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA]"
-            }`}>
+          {supplierInvoiceNumber && selectedVendor && (isSuperAdminOnly || documents.length > 0) && (
+            <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono ${activeTab === "details" ? "bg-white/20 text-white" : "bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA]"
+              }`}>
               ✓ Ready
             </span>
           )}
@@ -1371,19 +1426,21 @@ export default function CreateInvoiceOrderPage() {
               toast.info("Please enter the vendor's invoice number first.");
               return;
             }
+            if (!isSuperAdminOnly && documents.length === 0) {
+              toast.error("Please upload the Supplier Tax Invoice Attachment before moving to the next tab.");
+              return;
+            }
             setActiveTab("items");
           }}
-          className={`flex-1 flex items-center justify-center gap-2.5 py-3 px-4 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-            activeTab === "items"
-              ? "bg-[#0878F9] text-white shadow-xs"
-              : "text-[#526B91] hover:text-[#0B2148] hover:bg-[#F4F9FF]"
-          }`}
+          className={`flex-1 flex items-center justify-center gap-2.5 py-3 px-4 rounded-xl text-xs font-bold transition-all cursor-pointer ${activeTab === "items"
+            ? "bg-[#0878F9] text-white shadow-xs"
+            : "text-[#526B91] hover:text-[#0B2148] hover:bg-[#F4F9FF]"
+            }`}
         >
           <Package className="w-4 h-4" />
           <span>2. Products & Add Items</span>
-          <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono ${
-            activeTab === "items" ? "bg-white/20 text-white" : "bg-blue-100 text-blue-700"
-          }`}>
+          <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono ${activeTab === "items" ? "bg-white/20 text-white" : "bg-blue-100 text-blue-700"
+            }`}>
             {items.length} item{items.length === 1 ? "" : "s"}
           </span>
         </button>
@@ -1404,24 +1461,26 @@ export default function CreateInvoiceOrderPage() {
               toast.info("Please enter the vendor's invoice number first.");
               return;
             }
+            if (!isSuperAdminOnly && documents.length === 0) {
+              toast.error("Please upload the Supplier Tax Invoice Attachment before moving to the next tab.");
+              return;
+            }
             if (items.length === 0) {
               toast.info("Please add at least one line item before reviewing.");
               return;
             }
             setActiveTab("review");
           }}
-          className={`flex-1 flex items-center justify-center gap-2.5 py-3 px-4 rounded-xl text-xs font-bold transition-all cursor-pointer ${
-            activeTab === "review"
-              ? "bg-[#0878F9] text-white shadow-xs"
-              : "text-[#526B91] hover:text-[#0B2148] hover:bg-[#F4F9FF]"
-          }`}
+          className={`flex-1 flex items-center justify-center gap-2.5 py-3 px-4 rounded-xl text-xs font-bold transition-all cursor-pointer ${activeTab === "review"
+            ? "bg-[#0878F9] text-white shadow-xs"
+            : "text-[#526B91] hover:text-[#0B2148] hover:bg-[#F4F9FF]"
+            }`}
         >
           <CheckCircle2 className="w-4 h-4" />
           <span>3. Review & Summary</span>
           {items.length > 0 && (
-            <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono font-bold ${
-              activeTab === "review" ? "bg-white/20 text-white" : "bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA]"
-            }`}>
+            <span className={`text-[10px] px-2 py-0.5 rounded-full font-mono font-bold ${activeTab === "review" ? "bg-white/20 text-white" : "bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA]"
+              }`}>
               {currencySymbol}{calculations.grandTotal.toFixed(2)}
             </span>
           )}
@@ -1590,7 +1649,7 @@ export default function CreateInvoiceOrderPage() {
                 </div>
 
                 {/* Document Type */}
-                <div className="sm:col-span-2">
+                <div className="sm:col-span-1">
                   <label className="block text-[11px] font-semibold text-[#0B2148] mb-1">
                     Invoice Document Type
                   </label>
@@ -1605,6 +1664,90 @@ export default function CreateInvoiceOrderPage() {
                     <option value="DEBIT_NOTE">Debit Note</option>
                   </select>
                 </div>
+
+                {/* Pricing Basis: Default "As per Customs"; Admin & SuperAdmin can switch to "As per Price" with confirmation popup */}
+                <div className="sm:col-span-1">
+                  <label className="block text-[11px] font-semibold text-[#0B2148] mb-1 flex items-center justify-between">
+                    <span>Invoice Pricing Basis *</span>
+                    <span className="text-[10px] font-mono font-bold text-[#0878F9] bg-[#EAF5FF] px-1.5 py-0.2 rounded border border-[#D8E8FA]">
+                      {pricingBasis === "AS_PER_PRICE" ? "As per Price" : "Default: As per Customs"}
+                    </span>
+                  </label>
+                  {canSelectAsPerPrice ? (
+                    <div className="grid grid-cols-2 gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => setPricingBasis("AS_PER_CUSTOMS")}
+                        className={`py-2 px-2.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${pricingBasis === "AS_PER_CUSTOMS"
+                          ? "bg-[#EAF5FF] text-[#0878F9] border-[#0878F9] ring-1 ring-[#0878F9]/25"
+                          : "bg-[#F8FAFC] text-[#526B91] border-[#D8E8FA] hover:bg-white"
+                          }`}
+                      >
+                        As per Customs
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (pricingBasis !== "AS_PER_PRICE") {
+                            setIsConfirmAsPerPriceOpen(true);
+                          }
+                        }}
+                        className={`py-2 px-2.5 rounded-xl text-xs font-bold border transition-all cursor-pointer ${pricingBasis === "AS_PER_PRICE"
+                          ? "bg-[#0878F9] text-white border-[#0878F9] shadow-xs"
+                          : "bg-[#F8FAFC] text-[#526B91] border-[#D8E8FA] hover:bg-white"
+                          }`}
+                      >
+                        As per Price
+                      </button>
+                    </div>
+                  ) : (
+                    <div className="w-full px-3 py-2 text-xs bg-[#EAF5FF]/60 border border-[#D8E8FA] rounded-xl text-[#0878F9] font-bold flex items-center justify-between">
+                      <span>As per Customs</span>
+                      <span className="text-[10px] font-normal text-[#526B91]">Admin / SuperAdmin can switch to As per Price</span>
+                    </div>
+                  )}
+                </div>
+
+                {/* Confirmation Popup when switching to "As per Price" */}
+                {isConfirmAsPerPriceOpen && (
+                  <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-[#061B3A]/60 backdrop-blur-xs">
+                    <div className="bg-white rounded-2xl border border-[#D8E8FA] shadow-2xl max-w-md w-full p-6 space-y-4">
+                      <div className="flex items-start gap-3">
+                        <div className="w-10 h-10 rounded-xl bg-[#EAF5FF] border border-[#D8E8FA] flex items-center justify-center text-[#0878F9] shrink-0">
+                          <AlertCircle className="w-5 h-5" />
+                        </div>
+                        <div>
+                          <h3 className="text-sm font-bold text-[#0B2148]">
+                            Confirm Switch to &quot;As per Price&quot;?
+                          </h3>
+                          <p className="text-xs text-[#526B91] mt-1 leading-relaxed">
+                            This Invoice Order is currently set to <strong className="text-[#0B2148]">As per Customs</strong>. Switching to <strong className="text-[#0878F9]">As per Price</strong> will record and finalize the invoice based on actual commercial pricing.
+                          </p>
+                        </div>
+                      </div>
+                      <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#D8E8FA]">
+                        <button
+                          type="button"
+                          onClick={() => setIsConfirmAsPerPriceOpen(false)}
+                          className="px-4 py-2 rounded-xl text-xs font-semibold text-[#526B91] hover:text-[#0B2148] bg-[#F4F9FF] hover:bg-[#EAF5FF] border border-[#D8E8FA] transition-colors cursor-pointer"
+                        >
+                          No, Keep As per Customs
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setPricingBasis("AS_PER_PRICE");
+                            setIsConfirmAsPerPriceOpen(false);
+                            toast.success('Invoice Pricing Basis changed to "As per Price"');
+                          }}
+                          className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-[#0878F9] hover:bg-[#0667DB] transition-colors shadow-xs cursor-pointer"
+                        >
+                          Yes, Change to As per Price
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                )}
               </div>
 
               {/* Vendor Display Card */}
@@ -1637,7 +1780,8 @@ export default function CreateInvoiceOrderPage() {
               )}
             </div>
 
-            {/* Card 2: Payment Terms & Settlement */}
+            {/* Card 2: Payment Terms & Settlement — Visible ONLY to Super Admin (Admin sets during Super Admin approval) */}
+            {isSuperAdminOnly && (
             <div className="p-5 rounded-2xl border border-[#D8E8FA] bg-white space-y-4 shadow-2xs">
               <h3 className="text-xs font-bold uppercase tracking-wider text-[#0878F9] flex items-center gap-1.5">
                 <Tag className="w-4 h-4" />
@@ -1658,11 +1802,10 @@ export default function CreateInvoiceOrderPage() {
                         if (mode === "PAID") setInitialPaymentAmount(calculations.grandTotal);
                         else if (mode === "CREDIT") setInitialPaymentAmount(0);
                       }}
-                      className={`py-2.5 px-3 rounded-xl border font-bold text-xs cursor-pointer transition-all flex items-center justify-center text-center ${
-                        paymentMode === mode
-                          ? "bg-[#0878F9] border-[#0878F9] text-white shadow-xs"
-                          : "bg-[#F8FAFC] border-[#D8E8FA] text-[#526B91] hover:bg-slate-100"
-                      }`}
+                      className={`py-2.5 px-3 rounded-xl border font-bold text-xs cursor-pointer transition-all flex items-center justify-center text-center ${paymentMode === mode
+                        ? "bg-[#0878F9] border-[#0878F9] text-white shadow-xs"
+                        : "bg-[#F8FAFC] border-[#D8E8FA] text-[#526B91] hover:bg-slate-100"
+                        }`}
                     >
                       {mode === "CREDIT" ? "Credit (Pay Later)" : mode === "PAID" ? "Full Immediate" : "Partial Advance"}
                     </button>
@@ -1718,15 +1861,29 @@ export default function CreateInvoiceOrderPage() {
                 )}
               </div>
             </div>
+            )}
           </div>
 
           {/* Right Column (1 Col): Supporting Documents & Remarks */}
           <div className="space-y-6">
             {/* Card 3: Attachments */}
             <div className="p-5 rounded-2xl border border-[#D8E8FA] bg-white space-y-4 shadow-2xs">
-              <h3 className="text-xs font-bold uppercase tracking-wider text-[#0878F9] flex items-center gap-1.5">
-                <Paperclip className="w-4 h-4" />
-                <span>Supplier Tax Invoice Attachment</span>
+              <h3 className="text-xs font-bold uppercase tracking-wider text-[#0878F9] flex items-center justify-between gap-1.5">
+                <span className="flex items-center gap-1.5">
+                  <Paperclip className="w-4 h-4" />
+                  <span>Supplier Tax Invoice Attachment {!isSuperAdminOnly && <span className="text-red-500">*</span>}</span>
+                </span>
+                <span
+                  className={`text-[10px] font-bold px-2 py-0.5 rounded-full border ${
+                    isSuperAdminOnly
+                      ? "bg-[#F4F9FF] text-[#526B91] border-[#D8E8FA]"
+                      : documents.length > 0
+                      ? "bg-[#EAF5FF] text-[#0878F9] border-[#0878F9]/30"
+                      : "bg-rose-50 text-rose-600 border-rose-200"
+                  }`}
+                >
+                  {isSuperAdminOnly ? "Optional" : documents.length > 0 ? "Attached" : "Mandatory"}
+                </span>
               </h3>
 
               {/* Document Upload Button */}
@@ -1734,7 +1891,7 @@ export default function CreateInvoiceOrderPage() {
                 <input
                   type="file"
                   id="invoice-doc-upload"
-                  accept=".pdf,.png,.jpg,.jpeg"
+                  accept=".pdf,.png,.jpg,.jpeg,.webp,application/pdf,image/jpeg,image/png,image/webp"
                   onChange={(e) => handleFileUpload(e, "FINAL_TAX_INVOICE")}
                   className="hidden"
                   disabled={isUploadingDoc}
@@ -1748,7 +1905,7 @@ export default function CreateInvoiceOrderPage() {
                   <div className="text-xs font-bold text-[#0B2148]">
                     {isUploadingDoc ? "Uploading..." : "Upload Vendor Tax Invoice"}
                   </div>
-                  <div className="text-[10px] text-[#526B91]">PDF, PNG, JPG up to 15MB</div>
+                  <div className="text-[10px] text-[#526B91]">PDF, PNG, JPG, JPEG, WEBP up to 15MB</div>
                 </label>
               </div>
 
@@ -1807,6 +1964,10 @@ export default function CreateInvoiceOrderPage() {
                   toast.error("Please enter the vendor's invoice number.");
                   return;
                 }
+                if (!isSuperAdminOnly && documents.length === 0) {
+                  toast.error("Please upload the Supplier Tax Invoice Attachment before proceeding to the next tab.");
+                  return;
+                }
                 setActiveTab("items");
               }}
               className="w-full py-3.5 bg-[#0878F9] hover:bg-[#0667DB] text-white font-bold text-xs rounded-xl shadow-xs transition-all flex items-center justify-center gap-2 cursor-pointer"
@@ -1840,11 +2001,10 @@ export default function CreateInvoiceOrderPage() {
                 <span className="font-bold text-[#0B2148]">{supplierInvoiceNumber || "—"}</span>
               </div>
               <div className="flex items-center gap-2">
-                <span className={`text-[10px] font-mono px-2 py-0.5 rounded-lg border font-bold ${
-                  isDirect
-                    ? "bg-amber-50 text-amber-700 border-amber-200"
-                    : "bg-blue-50 text-blue-700 border-blue-200"
-                }`}>
+                <span className={`text-[10px] font-mono px-2 py-0.5 rounded-lg border font-bold ${isDirect
+                  ? "bg-amber-50 text-amber-700 border-amber-200"
+                  : "bg-blue-50 text-blue-700 border-blue-200"
+                  }`}>
                   {isDirect ? "⚡ Direct Invoice Order" : `PO: ${selectedPODetails?.poNumber || "Linked PO"}`}
                 </span>
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded-lg bg-slate-100 text-slate-700 font-bold border border-slate-200">
@@ -1864,458 +2024,314 @@ export default function CreateInvoiceOrderPage() {
           </div>
 
 
-              <div className="bg-white border border-[#D8E8FA] rounded-2xl p-5 shadow-2xs space-y-4">
-                {/* Top Toolbar */}
-                <div className="flex flex-wrap items-center justify-between gap-3">
-                  <div className="flex items-center gap-2.5">
-                    <div className="w-8 h-8 rounded-lg bg-blue-50 text-[#0878F9] border border-blue-200 flex items-center justify-center font-bold text-xs shrink-0">
-                      {items.length}
-                    </div>
-                    <div>
-                      <div className="flex items-center gap-2 flex-wrap">
-                        <h3 className="text-sm font-bold text-[#0B2148]">Invoice Line Items ({items.length})</h3>
-                        <div className="inline-flex items-center gap-1.5 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded text-[11px] font-mono font-bold text-blue-700">
-                          <span>{currency} ({currencySymbol})</span>
-                        </div>
-                      </div>
-                      <p className="text-[11px] text-[#526B91] mt-0.5">
-                        Vendor: <span className="font-semibold text-slate-700">{selectedVendor?.name || "Selected Vendor"}</span> • Search catalog or register new product
-                      </p>
+          <div className="bg-white border border-[#D8E8FA] rounded-2xl p-5 shadow-2xs space-y-4">
+            {/* Top Toolbar */}
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div className="flex items-center gap-2.5">
+                <div className="w-8 h-8 rounded-lg bg-blue-50 text-[#0878F9] border border-blue-200 flex items-center justify-center font-bold text-xs shrink-0">
+                  {items.length}
+                </div>
+                <div>
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h3 className="text-sm font-bold text-[#0B2148]">Invoice Line Items ({items.length})</h3>
+                    <div className="inline-flex items-center gap-1.5 bg-blue-50 border border-blue-200 px-2 py-0.5 rounded text-[11px] font-mono font-bold text-blue-700">
+                      <span>{currency} ({currencySymbol})</span>
                     </div>
                   </div>
+                  <p className="text-[11px] text-[#526B91] mt-0.5">
+                    Vendor: <span className="font-semibold text-slate-700">{selectedVendor?.name || "Selected Vendor"}</span> • Search catalog or register new product
+                  </p>
+                </div>
+              </div>
 
-                  <div className="flex flex-wrap items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
+                <button
+                  type="button"
+                  onClick={() => {
+                    resetNewProductForm();
+                    setIsNewProductModalOpen(true);
+                  }}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-all cursor-pointer shadow-xs"
+                >
+                  <Plus className="w-3.5 h-3.5" />
+                  <span>Register New Product</span>
+                </button>
+
+                {!isDirect && selectedPODetails && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={handleImportAllPOLines}
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#EAF5FF] border border-[#0878F9]/30 text-[#0878F9] hover:bg-[#0878F9] hover:text-white font-bold text-xs transition-all cursor-pointer"
+                      title="Import all remaining line items from this PO"
+                    >
+                      <Layers className="w-3.5 h-3.5" />
+                      <span>Import All PO Lines ({selectedPODetails.items?.length || 0})</span>
+                    </button>
+
                     <button
                       type="button"
                       onClick={() => {
-                        resetNewProductForm();
-                        setIsNewProductModalOpen(true);
+                        setSelectedPOItemIds([]);
+                        setIsPOImportModalOpen(true);
                       }}
-                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs transition-all cursor-pointer shadow-xs"
+                      className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 font-semibold text-xs transition-all cursor-pointer"
                     >
-                      <Plus className="w-3.5 h-3.5" />
-                      <span>Register New Product</span>
+                      <Package className="w-3.5 h-3.5 text-[#526B91]" />
+                      <span>Select Lines</span>
                     </button>
+                  </>
+                )}
+              </div>
+            </div>
 
-                    {!isDirect && selectedPODetails && (
-                      <>
-                        <button
-                          type="button"
-                          onClick={handleImportAllPOLines}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#EAF5FF] border border-[#0878F9]/30 text-[#0878F9] hover:bg-[#0878F9] hover:text-white font-bold text-xs transition-all cursor-pointer"
-                          title="Import all remaining line items from this PO"
-                        >
-                          <Layers className="w-3.5 h-3.5" />
-                          <span>Import All PO Lines ({selectedPODetails.items?.length || 0})</span>
-                        </button>
+            {/* Inline Category & Search Bar (Exact Stage 2 Flow) */}
+            <div className="pt-2 border-t border-[#EAF2FC]">
+              <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
+                {/* Category Dropdown */}
+                <div className="md:col-span-4 lg:col-span-3">
+                  <label className="text-[10px] font-bold text-[#526B91] uppercase tracking-wider block mb-1.5">
+                    Filter by Category
+                  </label>
+                  <div className="relative">
+                    <select
+                      value={catalogCategoryFilter}
+                      onChange={(e) => {
+                        setCatalogCategoryFilter(e.target.value);
+                        setIsSearchDropdownOpen(true);
+                      }}
+                      className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-xl py-2.5 px-3 text-xs font-bold text-[#0B2148] focus:outline-none focus:border-[#0878F9] cursor-pointer appearance-none pr-8"
+                    >
+                      <option value="ALL">All Product Categories</option>
+                      {COMMON_CATEGORIES.map((c) => (
+                        <option key={c} value={c}>{c}</option>
+                      ))}
+                    </select>
+                    <ChevronDown className="w-4 h-4 text-[#526B91] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                  </div>
+                </div>
 
-                        <button
-                          type="button"
-                          onClick={() => {
-                            setSelectedPOItemIds([]);
-                            setIsPOImportModalOpen(true);
-                          }}
-                          className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white border border-slate-300 text-slate-700 hover:bg-slate-50 font-semibold text-xs transition-all cursor-pointer"
-                        >
-                          <Package className="w-3.5 h-3.5 text-[#526B91]" />
-                          <span>Select Lines</span>
-                        </button>
-                      </>
+                {/* Part Name / Part Number Search Input with Dropdown */}
+                <div className="md:col-span-8 lg:col-span-9 relative" ref={searchContainerRef}>
+                  <label className="text-[10px] font-bold text-[#526B91] uppercase tracking-wider block mb-1.5">
+                    Search Part Name or Part Number
+                  </label>
+                  <div className="relative">
+                    <Search className="w-4 h-4 text-[#526B91] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                    <input
+                      type="text"
+                      value={catalogSearch}
+                      onFocus={() => setIsSearchDropdownOpen(true)}
+                      onChange={(e) => {
+                        setCatalogSearch(e.target.value);
+                        setIsSearchDropdownOpen(true);
+                      }}
+                      placeholder="Type part name, part number, brand, or UIN (e.g. BMS, STM32, JK-BD6A)..."
+                      className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-xl py-2.5 pl-10 pr-10 text-xs font-semibold text-[#0B2148] focus:outline-none focus:border-[#0878F9] placeholder:text-slate-400"
+                    />
+                    {catalogSearch && (
+                      <button
+                        type="button"
+                        onClick={() => setCatalogSearch("")}
+                        className="p-1 hover:bg-slate-200 rounded-full text-[#526B91] absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer"
+                        title="Clear search"
+                      >
+                        <X className="w-3.5 h-3.5" />
+                      </button>
                     )}
                   </div>
-                </div>
 
-                {/* Inline Category & Search Bar (Exact Stage 2 Flow) */}
-                <div className="pt-2 border-t border-[#EAF2FC]">
-                  <div className="grid grid-cols-1 md:grid-cols-12 gap-3 items-end">
-                    {/* Category Dropdown */}
-                    <div className="md:col-span-4 lg:col-span-3">
-                      <label className="text-[10px] font-bold text-[#526B91] uppercase tracking-wider block mb-1.5">
-                        Filter by Category
-                      </label>
-                      <div className="relative">
-                        <select
-                          value={catalogCategoryFilter}
-                          onChange={(e) => {
-                            setCatalogCategoryFilter(e.target.value);
-                            setIsSearchDropdownOpen(true);
-                          }}
-                          className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-xl py-2.5 px-3 text-xs font-bold text-[#0B2148] focus:outline-none focus:border-[#0878F9] cursor-pointer appearance-none pr-8"
+                  {/* Dropdown Results Box */}
+                  {isSearchDropdownOpen && (
+                    <div className="absolute left-0 right-0 top-full mt-2 bg-white border border-[#D8E8FA] rounded-2xl shadow-2xl z-40 max-h-[380px] overflow-y-auto divide-y divide-[#EAF2FC] p-2">
+                      <div className="px-3 py-2 flex items-center justify-between bg-[#F4F9FF] rounded-xl mb-1 text-[11px] font-semibold text-[#526B91]">
+                        <span>
+                          {loadingCatalog
+                            ? "Searching Product Master..."
+                            : `Found ${catalogData?.products?.length || 0} product(s) in catalog`}
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() => setIsSearchDropdownOpen(false)}
+                          className="text-[#526B91] hover:text-[#0B2148] text-[10px] uppercase font-bold"
                         >
-                          <option value="ALL">All Product Categories</option>
-                          {COMMON_CATEGORIES.map((c) => (
-                            <option key={c} value={c}>{c}</option>
-                          ))}
-                        </select>
-                        <ChevronDown className="w-4 h-4 text-[#526B91] absolute right-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                          Close ✕
+                        </button>
                       </div>
-                    </div>
 
-                    {/* Part Name / Part Number Search Input with Dropdown */}
-                    <div className="md:col-span-8 lg:col-span-9 relative" ref={searchContainerRef}>
-                      <label className="text-[10px] font-bold text-[#526B91] uppercase tracking-wider block mb-1.5">
-                        Search Part Name or Part Number
-                      </label>
-                      <div className="relative">
-                        <Search className="w-4 h-4 text-[#526B91] absolute left-3.5 top-1/2 -translate-y-1/2" />
-                        <input
-                          type="text"
-                          value={catalogSearch}
-                          onFocus={() => setIsSearchDropdownOpen(true)}
-                          onChange={(e) => {
-                            setCatalogSearch(e.target.value);
-                            setIsSearchDropdownOpen(true);
-                          }}
-                          placeholder="Type part name, part number, brand, or UIN (e.g. BMS, STM32, JK-BD6A)..."
-                          className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-xl py-2.5 pl-10 pr-10 text-xs font-semibold text-[#0B2148] focus:outline-none focus:border-[#0878F9] placeholder:text-slate-400"
-                        />
-                        {catalogSearch && (
+                      {loadingCatalog ? (
+                        <div className="py-8 flex flex-col items-center justify-center text-[#526B91]">
+                          <Loader2 className="w-5 h-5 animate-spin text-[#0878F9] mb-2" />
+                          <span className="text-xs">Searching Product Catalog...</span>
+                        </div>
+                      ) : (catalogData?.products || []).length === 0 ? (
+                        <div className="py-6 px-4 text-center text-[#526B91] space-y-2">
+                          <Package className="w-8 h-8 text-slate-300 mx-auto" />
+                          <p className="text-xs font-bold text-slate-700">
+                            No product found matching "{catalogSearch}"
+                          </p>
+                          <p className="text-[11px] text-[#526B91]">
+                            Register this component as a new product master with its technical specifications and image.
+                          </p>
                           <button
                             type="button"
-                            onClick={() => setCatalogSearch("")}
-                            className="p-1 hover:bg-slate-200 rounded-full text-[#526B91] absolute right-3 top-1/2 -translate-y-1/2 cursor-pointer"
-                            title="Clear search"
+                            onClick={() => {
+                              setIsSearchDropdownOpen(false);
+                              resetNewProductForm();
+                              const targetCat = catalogCategoryFilter !== "ALL" ? catalogCategoryFilter : "BMS";
+                              setNewProductForm((prev) => ({
+                                ...prev,
+                                name: catalogSearch,
+                                category: targetCat
+                              }));
+                              setIsNewProductModalOpen(true);
+                            }}
+                            className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer mt-1"
                           >
-                            <X className="w-3.5 h-3.5" />
+                            <Plus className="w-3.5 h-3.5" />
+                            <span>Register "{catalogSearch || "New Product"}"</span>
                           </button>
-                        )}
-                      </div>
-
-                      {/* Dropdown Results Box */}
-                      {isSearchDropdownOpen && (
-                        <div className="absolute left-0 right-0 top-full mt-2 bg-white border border-[#D8E8FA] rounded-2xl shadow-2xl z-40 max-h-[380px] overflow-y-auto divide-y divide-[#EAF2FC] p-2">
-                          <div className="px-3 py-2 flex items-center justify-between bg-[#F4F9FF] rounded-xl mb-1 text-[11px] font-semibold text-[#526B91]">
-                            <span>
-                              {loadingCatalog
-                                ? "Searching Product Master..."
-                                : `Found ${catalogData?.products?.length || 0} product(s) in catalog`}
-                            </span>
-                            <button
-                              type="button"
-                              onClick={() => setIsSearchDropdownOpen(false)}
-                              className="text-[#526B91] hover:text-[#0B2148] text-[10px] uppercase font-bold"
-                            >
-                              Close ✕
-                            </button>
-                          </div>
-
-                          {loadingCatalog ? (
-                            <div className="py-8 flex flex-col items-center justify-center text-[#526B91]">
-                              <Loader2 className="w-5 h-5 animate-spin text-[#0878F9] mb-2" />
-                              <span className="text-xs">Searching Product Catalog...</span>
-                            </div>
-                          ) : (catalogData?.products || []).length === 0 ? (
-                            <div className="py-6 px-4 text-center text-[#526B91] space-y-2">
-                              <Package className="w-8 h-8 text-slate-300 mx-auto" />
-                              <p className="text-xs font-bold text-slate-700">
-                                No product found matching "{catalogSearch}"
-                              </p>
-                              <p className="text-[11px] text-[#526B91]">
-                                Register this component as a new product master with its technical specifications and image.
-                              </p>
-                              <button
-                                type="button"
-                                onClick={() => {
-                                  setIsSearchDropdownOpen(false);
-                                  resetNewProductForm();
-                                  const targetCat = catalogCategoryFilter !== "ALL" ? catalogCategoryFilter : "BMS";
-                                  setNewProductForm((prev) => ({
-                                    ...prev,
-                                    name: catalogSearch,
-                                    category: targetCat
-                                  }));
-                                  setIsNewProductModalOpen(true);
-                                }}
-                                className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs rounded-xl shadow-xs cursor-pointer mt-1"
-                              >
-                                <Plus className="w-3.5 h-3.5" />
-                                <span>Register "{catalogSearch || "New Product"}"</span>
-                              </button>
-                            </div>
-                          ) : (
-                            (catalogData?.products || []).map((prod: any) => {
-                              const isInInvoice = items.some((it) => it.productId === prod.id);
-                              return (
-                                <div
-                                  key={prod.id}
-                                  className="p-2.5 flex items-center justify-between gap-3 hover:bg-[#F4F9FF]/80 rounded-xl transition-colors cursor-pointer group"
-                                  onClick={() => handleSelectCatalogProduct(prod)}
-                                >
-                                  <div className="flex items-center gap-3 min-w-0 flex-1">
-                                    <div className="w-11 h-11 rounded-xl bg-slate-100 border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center shadow-2xs">
-                                      {prod.imageUrl ? (
-                                        <img src={getMediaUrl(prod.imageUrl)} alt={prod.name} className="w-full h-full object-cover" />
-                                      ) : (
-                                        <ImageIcon className="w-5 h-5 text-slate-400" />
-                                      )}
-                                    </div>
-                                    <div className="min-w-0 space-y-0.5">
-                                      <div className="flex items-center gap-2">
-                                        <p className="text-xs font-bold text-[#0B2148] group-hover:text-[#0878F9] transition-colors truncate">
-                                          {prod.name}
-                                        </p>
-                                        {isInInvoice && (
-                                          <span className="text-[9px] font-bold px-1.5 py-0.2 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded shrink-0">
-                                            In Invoice
-                                          </span>
-                                        )}
-                                      </div>
-                                      <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-[#526B91]">
-                                        <span className="font-bold text-[#0878F9] bg-[#EAF5FF] px-1.5 py-0.5 rounded border border-blue-200">
-                                          {prod.partNumber}
-                                        </span>
-                                        <span className="px-1.5 py-0.5 bg-slate-100 border border-slate-200 rounded text-slate-700 font-sans font-semibold">
-                                          {prod.brand}
-                                        </span>
-                                        <span className="text-blue-700 font-bold bg-blue-50 px-1.5 py-0.5 rounded">
-                                          {prod.uin}
-                                        </span>
-                                        <span className="text-slate-500 font-sans">
-                                          • {prod.category} • {prod.unit || "PCS"}
-                                        </span>
-                                      </div>
-                                      {prod.technicalSpecs && (
-                                        <p className="text-[10px] text-[#526B91] truncate">{prod.technicalSpecs}</p>
-                                      )}
-                                    </div>
-                                  </div>
-
-                                  <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
-                                    <div className="text-right font-mono text-xs hidden sm:block mr-1">
-                                      <span className="font-bold text-slate-800">
-                                        {currencySymbol}{prod.material?.unitPrice?.toFixed(2) || "0.00"}
-                                      </span>
-                                    </div>
-
-                                    <button
-                                      type="button"
-                                      onClick={(e) => handleOpenEditProduct(prod, e)}
-                                      className="px-2.5 py-1.5 rounded-xl border border-[#D8E8FA] hover:border-[#0878F9] bg-white text-[#0878F9] hover:bg-blue-50 font-bold text-xs transition-all cursor-pointer flex items-center gap-1 shadow-2xs"
-                                      title="Edit Product Master & Image"
-                                    >
-                                      <Edit className="w-3.5 h-3.5" />
-                                      <span>Edit</span>
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      onClick={(e) => {
-                                        e.stopPropagation();
-                                        setDeleteProductTarget(prod);
-                                      }}
-                                      className="p-1.5 rounded-xl border border-red-200 hover:border-red-500 bg-white text-red-500 hover:bg-red-50 font-bold text-xs transition-all cursor-pointer shadow-2xs flex items-center justify-center"
-                                      title="Permanently Delete Product Master"
-                                    >
-                                      <Trash2 className="w-3.5 h-3.5" />
-                                    </button>
-
-                                    <button
-                                      type="button"
-                                      onClick={() => handleSelectCatalogProduct(prod)}
-                                      className="px-3.5 py-1.5 rounded-xl bg-[#0878F9] hover:bg-[#0667DB] text-white font-bold text-xs transition-all cursor-pointer shadow-2xs flex items-center gap-1"
-                                    >
-                                      <Plus className="w-3.5 h-3.5" />
-                                      <span>{isInInvoice ? "Add Again" : "Add to Invoice"}</span>
-                                    </button>
-                                  </div>
-                                </div>
-                              );
-                            })
-                          )}
                         </div>
+                      ) : (
+                        (catalogData?.products || []).map((prod: any) => {
+                          const isInInvoice = items.some((it) => it.productId === prod.id);
+                          return (
+                            <div
+                              key={prod.id}
+                              className="p-2.5 flex items-center justify-between gap-3 hover:bg-[#F4F9FF]/80 rounded-xl transition-colors cursor-pointer group"
+                              onClick={() => handleSelectCatalogProduct(prod)}
+                            >
+                              <div className="flex items-center gap-3 min-w-0 flex-1">
+                                <div className="w-11 h-11 rounded-xl bg-slate-100 border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center shadow-2xs">
+                                  {prod.imageUrl ? (
+                                    <img src={getMediaUrl(prod.imageUrl)} alt={prod.name} className="w-full h-full object-cover" />
+                                  ) : (
+                                    <ImageIcon className="w-5 h-5 text-slate-400" />
+                                  )}
+                                </div>
+                                <div className="min-w-0 space-y-0.5">
+                                  <div className="flex items-center gap-2">
+                                    <p className="text-xs font-bold text-[#0B2148] group-hover:text-[#0878F9] transition-colors truncate">
+                                      {prod.name}
+                                    </p>
+                                    {isInInvoice && (
+                                      <span className="text-[9px] font-bold px-1.5 py-0.2 bg-emerald-50 text-emerald-700 border border-emerald-200 rounded shrink-0">
+                                        In Invoice
+                                      </span>
+                                    )}
+                                  </div>
+                                  <div className="flex flex-wrap items-center gap-1.5 text-[10px] font-mono text-[#526B91]">
+                                    <span className="font-bold text-[#0878F9] bg-[#EAF5FF] px-1.5 py-0.5 rounded border border-blue-200">
+                                      {prod.partNumber}
+                                    </span>
+                                    <span className="px-1.5 py-0.5 bg-slate-100 border border-slate-200 rounded text-slate-700 font-sans font-semibold">
+                                      {prod.brand}
+                                    </span>
+                                    <span className="text-blue-700 font-bold bg-blue-50 px-1.5 py-0.5 rounded">
+                                      {prod.uin}
+                                    </span>
+                                    <span className="text-slate-500 font-sans">
+                                      • {prod.category} • {prod.unit || "PCS"}
+                                    </span>
+                                  </div>
+                                  {prod.technicalSpecs && (
+                                    <p className="text-[10px] text-[#526B91] truncate">{prod.technicalSpecs}</p>
+                                  )}
+                                </div>
+                              </div>
+
+                              <div className="flex items-center gap-2 shrink-0" onClick={(e) => e.stopPropagation()}>
+                                <div className="text-right font-mono text-xs hidden sm:block mr-1">
+                                  <span className="font-bold text-slate-800">
+                                    {currencySymbol}{prod.material?.unitPrice?.toFixed(2) || "0.00"}
+                                  </span>
+                                </div>
+
+                                <button
+                                  type="button"
+                                  onClick={(e) => handleOpenEditProduct(prod, e)}
+                                  className="px-2.5 py-1.5 rounded-xl border border-[#D8E8FA] hover:border-[#0878F9] bg-white text-[#0878F9] hover:bg-blue-50 font-bold text-xs transition-all cursor-pointer flex items-center gap-1 shadow-2xs"
+                                  title="Edit Product Master & Image"
+                                >
+                                  <Edit className="w-3.5 h-3.5" />
+                                  <span>Edit</span>
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    setDeleteProductTarget(prod);
+                                  }}
+                                  className="p-1.5 rounded-xl border border-red-200 hover:border-red-500 bg-white text-red-500 hover:bg-red-50 font-bold text-xs transition-all cursor-pointer shadow-2xs flex items-center justify-center"
+                                  title="Permanently Delete Product Master"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+
+                                <button
+                                  type="button"
+                                  onClick={() => handleSelectCatalogProduct(prod)}
+                                  className="px-3.5 py-1.5 rounded-xl bg-[#0878F9] hover:bg-[#0667DB] text-white font-bold text-xs transition-all cursor-pointer shadow-2xs flex items-center gap-1"
+                                >
+                                  <Plus className="w-3.5 h-3.5" />
+                                  <span>{isInInvoice ? "Add Again" : "Add to Invoice"}</span>
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })
                       )}
                     </div>
-                  </div>
+                  )}
                 </div>
+              </div>
+            </div>
 
-                {/* Line Items Table (Exact Stage 2 Flow) */}
-                <div className="bg-white border border-[#D8E8FA] rounded-2xl shadow-2xs overflow-hidden mt-4">
-                  {/* Desktop Table View (>= 1024px) */}
-                  <div className="hidden lg:block overflow-x-visible">
-                    <table className="w-full text-left border-collapse text-xs table-fixed">
-                      <thead>
-                        <tr className="bg-[#F4F9FF] border-b border-[#D8E8FA] text-[#526B91] text-[11px] uppercase tracking-wider">
-                          <th className="py-2.5 px-2.5 w-[22%] font-bold">Product / Identity</th>
-                          <th className="py-2.5 px-2 w-[11%] font-bold">UIN</th>
-                          <th className="py-2.5 px-2 w-[10%] font-bold">Batch #</th>
-                          <th className="py-2.5 px-1 w-[6%] font-bold text-center">Unit</th>
-                          <th className="py-2.5 px-1 w-[6%] font-bold text-center">Qty *</th>
-                          <th className="py-2.5 px-2 w-[11%] font-bold text-right">Price ({currencySymbol}) *</th>
-                          <th className="py-2.5 px-1.5 w-[8%] font-bold text-right">Disc ({currencySymbol})</th>
-                          <th className="py-2.5 px-1 w-[7%] font-bold text-center">Tax</th>
-                          <th className="py-2.5 px-2 w-[12%] font-bold text-right">Total ({currencySymbol})</th>
-                          <th className="py-2.5 px-1 w-[7%] font-bold text-center">Action</th>
-                        </tr>
-                      </thead>
-                      <tbody className="divide-y divide-[#EAF2FC]">
-                        {items.length === 0 ? (
-                          <tr>
-                            <td colSpan={10} className="py-12 text-center text-[#526B91]">
-                              <div className="max-w-md mx-auto space-y-3">
-                                <Package className="w-10 h-10 text-slate-300 mx-auto" />
-                                <p className="font-bold text-slate-700">No items added to this Invoice Order yet.</p>
-                                <p className="text-xs text-[#526B91]">
-                                  Select a category and type a part name or part number in the search bar above, or register a new component master.
-                                </p>
-                                {!isDirect && selectedPODetails && (
-                                  <div className="pt-2 flex items-center justify-center gap-2">
-                                    <button
-                                      type="button"
-                                      onClick={handleImportAllPOLines}
-                                      className="px-4 py-2 bg-[#0878F9] text-white rounded-xl font-bold text-xs hover:bg-[#0667DB] cursor-pointer flex items-center gap-1.5 shadow-2xs"
-                                    >
-                                      <Layers className="w-4 h-4" />
-                                      <span>Import All PO Lines</span>
-                                    </button>
-                                  </div>
-                                )}
-                              </div>
-                            </td>
-                          </tr>
-                        ) : (
-                          items.map((item, idx) => {
-                            const lineSub = Number(item.invoiceQuantity || 0) * Number(item.unitPrice || 0);
-                            const discount = Math.min(lineSub, Number(item.discount || 0));
-                            const taxable = Math.max(0, lineSub - discount);
-                            const taxAmount = (taxable * Number(item.taxRate || 0)) / 100;
-                            const lineTotal = taxable + taxAmount;
-
-                            return (
-                              <tr key={item.id} className="hover:bg-slate-50/70 transition-colors">
-                                {/* 1. Product / Identity / Part No / Brand */}
-                                <td className="py-2 px-2.5 align-middle">
-                                  <div className="flex items-center gap-2 min-w-0">
-                                    <div className="w-7 h-7 rounded-lg bg-slate-100 border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center shadow-2xs">
-                                      {item.imageUrl ? (
-                                        <img src={getMediaUrl(item.imageUrl)} alt={item.name} className="w-full h-full object-cover" />
-                                      ) : (
-                                        <Package className="w-3.5 h-3.5 text-slate-400" />
-                                      )}
-                                    </div>
-                                    <div className="min-w-0">
-                                      <p className="font-bold text-[#0B2148] truncate text-xs leading-tight" title={item.name}>{item.name}</p>
-                                      <div className="flex items-center gap-1 text-[10px] text-[#526B91] font-mono truncate mt-0.5">
-                                        <span className="font-bold text-[#0878F9]">{item.partNumber || "—"}</span>
-                                        {item.brand && <span>• {item.brand}</span>}
-                                      </div>
-                                    </div>
-                                  </div>
-                                </td>
-
-                                {/* 2. UIN */}
-                                <td className="py-2 px-2 align-middle font-mono text-[10px] text-blue-700 font-bold truncate">
-                                  {item.productUin ? (
-                                    <span className="bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200 block truncate" title={item.productUin}>
-                                      {item.productUin}
-                                    </span>
-                                  ) : (
-                                    <span className="text-slate-400">Auto UIN</span>
-                                  )}
-                                </td>
-
-                                {/* 3. Batch Number */}
-                                <td className="py-2 px-2 align-middle">
-                                  <input
-                                    type="text"
-                                    value={item.batchNumber || ""}
-                                    onChange={(e) => handleItemFieldChange(idx, "batchNumber", e.target.value)}
-                                    placeholder="Batch #"
-                                    className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg px-2 py-1 text-xs font-mono focus:bg-white focus:border-[#0878F9] focus:outline-none"
-                                  />
-                                </td>
-
-                                {/* 4. Unit */}
-                                <td className="py-2 px-1 align-middle text-center">
-                                  <select
-                                    value={item.unit}
-                                    onChange={(e) => handleItemFieldChange(idx, "unit", e.target.value)}
-                                    className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg py-1 px-0.5 text-[11px] font-bold text-center focus:bg-white focus:border-[#0878F9] focus:outline-none"
-                                  >
-                                    {COMMON_UNITS.map((u) => (
-                                      <option key={u} value={u}>{u}</option>
-                                    ))}
-                                  </select>
-                                </td>
-
-                                {/* 5. Quantity */}
-                                <td className="py-2 px-1 align-middle text-center">
-                                  <input
-                                    type="number"
-                                    min="1"
-                                    value={item.invoiceQuantity}
-                                    onChange={(e) => handleItemFieldChange(idx, "invoiceQuantity", Math.max(1, parseInt(e.target.value) || 1))}
-                                    className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg py-1 px-1 text-center font-mono font-bold text-xs focus:bg-white focus:border-[#0878F9] focus:outline-none"
-                                  />
-                                </td>
-
-                                {/* 6. Unit Price */}
-                                <td className="py-2 px-2 align-middle text-right">
-                                  <input
-                                    type="number"
-                                    min="0.01"
-                                    step="0.01"
-                                    value={item.unitPrice}
-                                    onChange={(e) => handleItemFieldChange(idx, "unitPrice", parseFloat(e.target.value) || 0)}
-                                    className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg py-1 px-1.5 text-right font-mono font-bold text-xs focus:bg-white focus:border-[#0878F9] focus:outline-none"
-                                  />
-                                </td>
-
-                                {/* 7. Discount */}
-                                <td className="py-2 px-1.5 align-middle text-right">
-                                  <input
-                                    type="number"
-                                    min="0"
-                                    step="0.01"
-                                    value={item.discount}
-                                    onChange={(e) => handleItemFieldChange(idx, "discount", Math.max(0, parseFloat(e.target.value) || 0))}
-                                    className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg py-1 px-1 text-right font-mono text-xs focus:bg-white focus:border-[#0878F9] focus:outline-none"
-                                  />
-                                </td>
-
-                                {/* 8. Tax % */}
-                                <td className="py-2 px-1 align-middle text-center">
-                                  <select
-                                    value={item.taxRate}
-                                    onChange={(e) => handleItemFieldChange(idx, "taxRate", parseFloat(e.target.value) || 0)}
-                                    className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg py-1 px-0.5 text-center font-mono font-bold text-xs focus:bg-white focus:border-[#0878F9] focus:outline-none"
-                                  >
-                                    {TAX_RATES.map((r) => (
-                                      <option key={r} value={r}>{r}%</option>
-                                    ))}
-                                  </select>
-                                </td>
-
-                                {/* 9. Line Total */}
-                                <td className="py-2 px-2 align-middle text-right font-mono font-bold text-[#0B2148] text-xs whitespace-nowrap">
-                                  {currencySymbol}{lineTotal.toFixed(2)}
-                                </td>
-
-                                {/* 10. Actions */}
-                                <td className="py-2 px-1 align-middle text-center">
-                                  <button
-                                    type="button"
-                                    onClick={() => handleRemoveItem(idx)}
-                                    className="p-1.5 text-red-500 hover:text-red-700 hover:bg-red-50 rounded-lg cursor-pointer transition-colors inline-flex items-center justify-center"
-                                    title="Remove Item"
-                                  >
-                                    <Trash2 className="w-3.5 h-3.5" />
-                                  </button>
-                                </td>
-                              </tr>
-                            );
-                          })
-                        )}
-                      </tbody>
-                    </table>
-                  </div>
-
-                  {/* Mobile Table View (< 1024px) */}
-                  <div className="lg:hidden divide-y divide-[#EAF2FC] p-3 space-y-3">
+            {/* Line Items Table (Exact Stage 2 Flow) */}
+            <div className="bg-white border border-[#D8E8FA] rounded-2xl shadow-2xs overflow-hidden mt-4">
+              {/* Desktop Table View (>= 1024px) */}
+              <div className="hidden lg:block overflow-x-visible">
+                <table className="w-full text-left border-collapse text-xs table-fixed">
+                  <thead>
+                    <tr className="bg-[#F4F9FF] border-b border-[#D8E8FA] text-[#526B91] text-[11px] uppercase tracking-wider">
+                      <th className="py-2.5 px-2.5 w-[22%] font-bold">Product / Identity</th>
+                      <th className="py-2.5 px-2 w-[11%] font-bold">UIN</th>
+                      <th className="py-2.5 px-2 w-[10%] font-bold">Batch #</th>
+                      <th className="py-2.5 px-1 w-[6%] font-bold text-center">Unit</th>
+                      <th className="py-2.5 px-1 w-[6%] font-bold text-center">Qty *</th>
+                      <th className="py-2.5 px-2 w-[11%] font-bold text-right">Price ({currencySymbol}) *</th>
+                      <th className="py-2.5 px-1.5 w-[8%] font-bold text-right">Disc ({currencySymbol})</th>
+                      <th className="py-2.5 px-1 w-[7%] font-bold text-center">Tax</th>
+                      <th className="py-2.5 px-2 w-[12%] font-bold text-right">Total ({currencySymbol})</th>
+                      <th className="py-2.5 px-1 w-[7%] font-bold text-center">Action</th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-[#EAF2FC]">
                     {items.length === 0 ? (
-                      <div className="py-8 text-center text-[#526B91]">
-                        <Package className="w-8 h-8 text-slate-300 mx-auto mb-2" />
-                        <p className="text-xs font-bold text-slate-700">No items added yet</p>
-                      </div>
+                      <tr>
+                        <td colSpan={10} className="py-12 text-center text-[#526B91]">
+                          <div className="max-w-md mx-auto space-y-3">
+                            <Package className="w-10 h-10 text-slate-300 mx-auto" />
+                            <p className="font-bold text-slate-700">No items added to this Invoice Order yet.</p>
+                            <p className="text-xs text-[#526B91]">
+                              Select a category and type a part name or part number in the search bar above, or register a new component master.
+                            </p>
+                            {!isDirect && selectedPODetails && (
+                              <div className="pt-2 flex items-center justify-center gap-2">
+                                <button
+                                  type="button"
+                                  onClick={handleImportAllPOLines}
+                                  className="px-4 py-2 bg-[#0878F9] text-white rounded-xl font-bold text-xs hover:bg-[#0667DB] cursor-pointer flex items-center gap-1.5 shadow-2xs"
+                                >
+                                  <Layers className="w-4 h-4" />
+                                  <span>Import All PO Lines</span>
+                                </button>
+                              </div>
+                            )}
+                          </div>
+                        </td>
+                      </tr>
                     ) : (
                       items.map((item, idx) => {
                         const lineSub = Number(item.invoiceQuantity || 0) * Number(item.unitPrice || 0);
@@ -2325,83 +2341,227 @@ export default function CreateInvoiceOrderPage() {
                         const lineTotal = taxable + taxAmount;
 
                         return (
-                          <div key={item.id} className="p-3 bg-white border border-[#D8E8FA] rounded-xl space-y-3">
-                            <div className="flex items-start justify-between gap-2">
-                              <div>
-                                <p className="font-bold text-xs text-[#0B2148]">{item.name}</p>
-                                <p className="text-[10px] font-mono text-[#0878F9]">{item.partNumber || "No Part #"}</p>
+                          <tr key={item.id} className="hover:bg-slate-50/70 transition-colors">
+                            {/* 1. Product / Identity / Part No / Brand */}
+                            <td className="py-2 px-2.5 align-middle">
+                              <div className="flex items-center gap-2 min-w-0">
+                                <div className="w-7 h-7 rounded-lg bg-slate-100 border border-slate-200 overflow-hidden shrink-0 flex items-center justify-center shadow-2xs">
+                                  {item.imageUrl ? (
+                                    <img src={getMediaUrl(item.imageUrl)} alt={item.name} className="w-full h-full object-cover" />
+                                  ) : (
+                                    <Package className="w-3.5 h-3.5 text-slate-400" />
+                                  )}
+                                </div>
+                                <div className="min-w-0">
+                                  <p className="font-bold text-[#0B2148] truncate text-xs leading-tight" title={item.name}>{item.name}</p>
+                                  <div className="flex items-center gap-1 text-[10px] text-[#526B91] font-mono truncate mt-0.5">
+                                    <span className="font-bold text-[#0878F9]">{item.partNumber || "—"}</span>
+                                    {item.brand && <span>• {item.brand}</span>}
+                                  </div>
+                                </div>
                               </div>
+                            </td>
+
+                            {/* 2. UIN */}
+                            <td className="py-2 px-2 align-middle font-mono text-[10px] text-blue-700 font-bold truncate">
+                              {item.productUin ? (
+                                <span className="bg-blue-50 px-1.5 py-0.5 rounded border border-blue-200 block truncate" title={item.productUin}>
+                                  {item.productUin}
+                                </span>
+                              ) : (
+                                <span className="text-slate-400">Auto UIN</span>
+                              )}
+                            </td>
+
+                            {/* 3. Batch Number */}
+                            <td className="py-2 px-2 align-middle">
+                              <input
+                                type="text"
+                                value={item.batchNumber || ""}
+                                onChange={(e) => handleItemFieldChange(idx, "batchNumber", e.target.value)}
+                                placeholder="Batch #"
+                                className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg px-2 py-1 text-xs font-mono focus:bg-white focus:border-[#0878F9] focus:outline-none"
+                              />
+                            </td>
+
+                            {/* 4. Unit */}
+                            <td className="py-2 px-1 align-middle text-center">
+                              <select
+                                value={item.unit}
+                                onChange={(e) => handleItemFieldChange(idx, "unit", e.target.value)}
+                                className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg py-1 px-0.5 text-[11px] font-bold text-center focus:bg-white focus:border-[#0878F9] focus:outline-none"
+                              >
+                                {COMMON_UNITS.map((u) => (
+                                  <option key={u} value={u}>{u}</option>
+                                ))}
+                              </select>
+                            </td>
+
+                            {/* 5. Quantity */}
+                            <td className="py-2 px-1 align-middle text-center">
+                              <input
+                                type="number"
+                                min="1"
+                                value={item.invoiceQuantity}
+                                onChange={(e) => handleItemFieldChange(idx, "invoiceQuantity", Math.max(1, parseInt(e.target.value) || 1))}
+                                className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg py-1 px-1 text-center font-mono font-bold text-xs focus:bg-white focus:border-[#0878F9] focus:outline-none"
+                              />
+                            </td>
+
+                            {/* 6. Unit Price */}
+                            <td className="py-2 px-2 align-middle text-right">
+                              <input
+                                type="number"
+                                min="0.01"
+                                step="0.01"
+                                value={item.unitPrice}
+                                onChange={(e) => handleItemFieldChange(idx, "unitPrice", parseFloat(e.target.value) || 0)}
+                                className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg py-1 px-1.5 text-right font-mono font-bold text-xs focus:bg-white focus:border-[#0878F9] focus:outline-none"
+                              />
+                            </td>
+
+                            {/* 7. Discount */}
+                            <td className="py-2 px-1.5 align-middle text-right">
+                              <input
+                                type="number"
+                                min="0"
+                                step="0.01"
+                                value={item.discount}
+                                onChange={(e) => handleItemFieldChange(idx, "discount", Math.max(0, parseFloat(e.target.value) || 0))}
+                                className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg py-1 px-1 text-right font-mono text-xs focus:bg-white focus:border-[#0878F9] focus:outline-none"
+                              />
+                            </td>
+
+                            {/* 8. Tax % */}
+                            <td className="py-2 px-1 align-middle text-center">
+                              <select
+                                value={item.taxRate}
+                                onChange={(e) => handleItemFieldChange(idx, "taxRate", parseFloat(e.target.value) || 0)}
+                                className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg py-1 px-0.5 text-center font-mono font-bold text-xs focus:bg-white focus:border-[#0878F9] focus:outline-none"
+                              >
+                                {TAX_RATES.map((r) => (
+                                  <option key={r} value={r}>{r}%</option>
+                                ))}
+                              </select>
+                            </td>
+
+                            {/* 9. Line Total */}
+                            <td className="py-2 px-2 align-middle text-right font-mono font-bold text-[#0B2148] text-xs whitespace-nowrap">
+                              {currencySymbol}{lineTotal.toFixed(2)}
+                            </td>
+
+                            {/* 10. Actions */}
+                            <td className="py-2 px-1 align-middle text-center">
                               <button
                                 type="button"
                                 onClick={() => handleRemoveItem(idx)}
-                                className="p-1 text-red-500 hover:bg-red-50 rounded-lg"
+                                className="p-1.5 text-red-500 hover:text-red-700 hover:bg-red-50 rounded-lg cursor-pointer transition-colors inline-flex items-center justify-center"
+                                title="Remove Item"
                               >
-                                <Trash2 className="w-4 h-4" />
+                                <Trash2 className="w-3.5 h-3.5" />
                               </button>
-                            </div>
-
-                            <div className="grid grid-cols-2 gap-2">
-                              <div>
-                                <label className="text-[10px] text-[#526B91] font-bold block mb-1">Qty</label>
-                                <input
-                                  type="number"
-                                  min="1"
-                                  value={item.invoiceQuantity}
-                                  onChange={(e) => handleItemFieldChange(idx, "invoiceQuantity", Math.max(1, parseInt(e.target.value) || 1))}
-                                  className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg p-1.5 text-center font-mono font-bold text-xs"
-                                />
-                              </div>
-                              <div>
-                                <label className="text-[10px] text-[#526B91] font-bold block mb-1">Unit</label>
-                                <select
-                                  value={item.unit}
-                                  onChange={(e) => handleItemFieldChange(idx, "unit", e.target.value)}
-                                  className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg p-1.5 text-xs font-bold"
-                                >
-                                  {COMMON_UNITS.map((u) => (
-                                    <option key={u} value={u}>{u}</option>
-                                  ))}
-                                </select>
-                              </div>
-                              <div>
-                                <label className="text-[10px] text-[#526B91] font-bold block mb-1">Unit Price ({currencySymbol})</label>
-                                <input
-                                  type="number"
-                                  min="0.01"
-                                  step="0.01"
-                                  value={item.unitPrice}
-                                  onChange={(e) => handleItemFieldChange(idx, "unitPrice", parseFloat(e.target.value) || 0)}
-                                  className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg p-1.5 text-right font-mono font-bold text-xs"
-                                />
-                              </div>
-                              <div>
-                                <label className="text-[10px] text-[#526B91] font-bold block mb-1">Tax %</label>
-                                <select
-                                  value={item.taxRate}
-                                  onChange={(e) => handleItemFieldChange(idx, "taxRate", parseFloat(e.target.value) || 0)}
-                                  className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg p-1.5 text-center font-mono font-bold text-xs"
-                                >
-                                  {TAX_RATES.map((r) => (
-                                    <option key={r} value={r}>{r}%</option>
-                                  ))}
-                                </select>
-                              </div>
-                            </div>
-
-                            <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-xs">
-                              <span className="font-mono text-[10px] text-blue-700 bg-blue-50 px-2 py-0.5 rounded">
-                                {item.productUin || "Auto UIN"}
-                              </span>
-                              <span className="font-mono font-bold text-[#0B2148]">
-                                Total: {currencySymbol}{lineTotal.toFixed(2)}
-                              </span>
-                            </div>
-                          </div>
+                            </td>
+                          </tr>
                         );
                       })
                     )}
+                  </tbody>
+                </table>
+              </div>
+
+              {/* Mobile Table View (< 1024px) */}
+              <div className="lg:hidden divide-y divide-[#EAF2FC] p-3 space-y-3">
+                {items.length === 0 ? (
+                  <div className="py-8 text-center text-[#526B91]">
+                    <Package className="w-8 h-8 text-slate-300 mx-auto mb-2" />
+                    <p className="text-xs font-bold text-slate-700">No items added yet</p>
                   </div>
-                </div>
+                ) : (
+                  items.map((item, idx) => {
+                    const lineSub = Number(item.invoiceQuantity || 0) * Number(item.unitPrice || 0);
+                    const discount = Math.min(lineSub, Number(item.discount || 0));
+                    const taxable = Math.max(0, lineSub - discount);
+                    const taxAmount = (taxable * Number(item.taxRate || 0)) / 100;
+                    const lineTotal = taxable + taxAmount;
+
+                    return (
+                      <div key={item.id} className="p-3 bg-white border border-[#D8E8FA] rounded-xl space-y-3">
+                        <div className="flex items-start justify-between gap-2">
+                          <div>
+                            <p className="font-bold text-xs text-[#0B2148]">{item.name}</p>
+                            <p className="text-[10px] font-mono text-[#0878F9]">{item.partNumber || "No Part #"}</p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={() => handleRemoveItem(idx)}
+                            className="p-1 text-red-500 hover:bg-red-50 rounded-lg"
+                          >
+                            <Trash2 className="w-4 h-4" />
+                          </button>
+                        </div>
+
+                        <div className="grid grid-cols-2 gap-2">
+                          <div>
+                            <label className="text-[10px] text-[#526B91] font-bold block mb-1">Qty</label>
+                            <input
+                              type="number"
+                              min="1"
+                              value={item.invoiceQuantity}
+                              onChange={(e) => handleItemFieldChange(idx, "invoiceQuantity", Math.max(1, parseInt(e.target.value) || 1))}
+                              className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg p-1.5 text-center font-mono font-bold text-xs"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] text-[#526B91] font-bold block mb-1">Unit</label>
+                            <select
+                              value={item.unit}
+                              onChange={(e) => handleItemFieldChange(idx, "unit", e.target.value)}
+                              className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg p-1.5 text-xs font-bold"
+                            >
+                              {COMMON_UNITS.map((u) => (
+                                <option key={u} value={u}>{u}</option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="text-[10px] text-[#526B91] font-bold block mb-1">Unit Price ({currencySymbol})</label>
+                            <input
+                              type="number"
+                              min="0.01"
+                              step="0.01"
+                              value={item.unitPrice}
+                              onChange={(e) => handleItemFieldChange(idx, "unitPrice", parseFloat(e.target.value) || 0)}
+                              className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg p-1.5 text-right font-mono font-bold text-xs"
+                            />
+                          </div>
+                          <div>
+                            <label className="text-[10px] text-[#526B91] font-bold block mb-1">Tax %</label>
+                            <select
+                              value={item.taxRate}
+                              onChange={(e) => handleItemFieldChange(idx, "taxRate", parseFloat(e.target.value) || 0)}
+                              className="w-full bg-[#F4F9FF] border border-[#D8E8FA] rounded-lg p-1.5 text-center font-mono font-bold text-xs"
+                            >
+                              {TAX_RATES.map((r) => (
+                                <option key={r} value={r}>{r}%</option>
+                              ))}
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="flex items-center justify-between pt-2 border-t border-slate-100 text-xs">
+                          <span className="font-mono text-[10px] text-blue-700 bg-blue-50 px-2 py-0.5 rounded">
+                            {item.productUin || "Auto UIN"}
+                          </span>
+                          <span className="font-mono font-bold text-[#0B2148]">
+                            Total: {currencySymbol}{lineTotal.toFixed(2)}
+                          </span>
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
           </div>
 
           {/* Bottom Action & Quick Summary Bar (Full Width) */}
@@ -2715,7 +2875,8 @@ export default function CreateInvoiceOrderPage() {
 
             {/* Right 1 Col: Payment Settlement, Documents & Inward Submission */}
             <div className="space-y-6">
-              {/* Payment Terms Review Card */}
+              {/* Payment Terms Review Card — Visible ONLY to Super Admin */}
+              {isSuperAdminOnly && (
               <div className="p-5 rounded-2xl border border-[#D8E8FA] bg-white space-y-4 shadow-2xs">
                 <h3 className="text-xs font-bold uppercase tracking-wider text-[#0878F9] flex items-center gap-1.5">
                   <Tag className="w-4 h-4" />
@@ -2761,6 +2922,7 @@ export default function CreateInvoiceOrderPage() {
                   </div>
                 </div>
               </div>
+              )}
 
               {/* Supporting Attachments & Remarks */}
               <div className="p-5 rounded-2xl border border-[#D8E8FA] bg-white space-y-3 shadow-2xs">
@@ -2800,17 +2962,29 @@ export default function CreateInvoiceOrderPage() {
                 <div className="space-y-1">
                   <div className="font-bold text-xs text-[#0B2148] flex items-center gap-1.5">
                     <CheckCircle2 className="w-4 h-4 text-[#0878F9]" />
-                    <span>Inward Verification Handover</span>
+                    <span>
+                      {isSuperAdminOnly && isEditMode && editData?.status === "PENDING_ADMIN_APPROVAL"
+                        ? "Super Admin Verification"
+                        : "Verification Handover"}
+                    </span>
                   </div>
                   <p className="text-[11px] text-[#526B91] leading-relaxed">
-                    Submitting this Invoice Order will dispatch it directly to the Inventory Manager for blind physical receiving, QC inspection, and stock inward posting.
+                    {isSuperAdminOnly && isEditMode && editData?.status === "PENDING_ADMIN_APPROVAL"
+                      ? "Clicking Verified saves all changes, approves this Invoice Order, and releases it directly to Inv Verify for physical receiving and stock posting."
+                      : "Submitting this Invoice Order sends it to Super Admin for verification & approval, after which it moves to Inv Verify for physical receiving and stock posting."}
                   </p>
                 </div>
 
                 <div className="space-y-2 pt-1">
+                  {!isSuperAdminOnly && documents.length === 0 && (
+                    <div className="p-2.5 rounded-xl bg-rose-50 border border-rose-200 text-[11px] font-semibold text-rose-700 flex items-center gap-1.5">
+                      <AlertCircle className="w-4 h-4 shrink-0" />
+                      <span>Please attach the Supplier Tax Invoice (Step 1) before submitting.</span>
+                    </div>
+                  )}
                   <button
                     type="button"
-                    disabled={createIOMutation.isPending || items.length === 0}
+                    disabled={createIOMutation.isPending || items.length === 0 || (!isSuperAdminOnly && documents.length === 0)}
                     onClick={() => createIOMutation.mutate(true)}
                     className="w-full py-3 bg-[#0878F9] hover:bg-[#0667DB] text-white font-bold text-xs rounded-xl shadow-xs transition-all flex items-center justify-center gap-2 cursor-pointer disabled:opacity-50"
                   >
@@ -2819,17 +2993,25 @@ export default function CreateInvoiceOrderPage() {
                     ) : (
                       <Check className="w-4 h-4" />
                     )}
-                    <span>{isEditMode ? "Update & Submit for Inward Verification" : "Submit for Inward Verification"}</span>
+                    <span>
+                      {isSuperAdminOnly && isEditMode && editData?.status === "PENDING_ADMIN_APPROVAL"
+                        ? "Verified"
+                        : isEditMode
+                        ? "Update & Submit for Verification"
+                        : "Submit for Verification"}
+                    </span>
                   </button>
 
-                  <button
-                    type="button"
-                    disabled={createIOMutation.isPending || items.length === 0}
-                    onClick={() => createIOMutation.mutate(false)}
-                    className="w-full py-2.5 bg-white border border-[#D8E8FA] text-[#0B2148] hover:bg-slate-50 font-bold text-xs rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
-                  >
-                    <span>{isEditMode ? "Update Draft" : "Save as Draft"}</span>
-                  </button>
+                  {!(isSuperAdminOnly && isEditMode && editData?.status === "PENDING_ADMIN_APPROVAL") && (
+                    <button
+                      type="button"
+                      disabled={createIOMutation.isPending || items.length === 0}
+                      onClick={() => createIOMutation.mutate(false)}
+                      className="w-full py-2.5 bg-white border border-[#D8E8FA] text-[#0B2148] hover:bg-slate-50 font-bold text-xs rounded-xl transition-all flex items-center justify-center gap-1.5 cursor-pointer disabled:opacity-50"
+                    >
+                      <span>{isEditMode ? "Update Draft" : "Save as Draft"}</span>
+                    </button>
+                  )}
 
                   <div className="grid grid-cols-2 gap-2 pt-1">
                     <button
@@ -2901,15 +3083,14 @@ export default function CreateInvoiceOrderPage() {
                             prev.includes(line.id) ? prev.filter((id) => id !== line.id) : [...prev, line.id]
                           );
                         }}
-                        className={`p-3 flex items-center justify-between gap-3 cursor-pointer transition-colors ${
-                          isChecked ? "bg-blue-50/70" : "hover:bg-slate-50"
-                        }`}
+                        className={`p-3 flex items-center justify-between gap-3 cursor-pointer transition-colors ${isChecked ? "bg-blue-50/70" : "hover:bg-slate-50"
+                          }`}
                       >
                         <div className="flex items-center gap-3">
                           <input
                             type="checkbox"
                             checked={isChecked}
-                            onChange={() => {}}
+                            onChange={() => { }}
                             className="rounded border-slate-300 text-[#0878F9] focus:ring-[#0878F9]"
                           />
                           <div>
@@ -3098,11 +3279,10 @@ export default function CreateInvoiceOrderPage() {
                             <div
                               key={family.partNumber}
                               onClick={() => handleSelectPartFamily(family)}
-                              className={`p-2.5 rounded-xl flex flex-col gap-1.5 cursor-pointer transition-all text-xs ${
-                                isSelected
-                                  ? "bg-blue-50/90 border border-blue-300 shadow-2xs"
-                                  : "hover:bg-slate-50 border border-transparent"
-                              }`}
+                              className={`p-2.5 rounded-xl flex flex-col gap-1.5 cursor-pointer transition-all text-xs ${isSelected
+                                ? "bg-blue-50/90 border border-blue-300 shadow-2xs"
+                                : "hover:bg-slate-50 border border-transparent"
+                                }`}
                             >
                               <div className="flex items-center justify-between gap-2">
                                 <div className="flex items-center gap-2 min-w-0">
@@ -3111,9 +3291,8 @@ export default function CreateInvoiceOrderPage() {
                                   </span>
                                   <p className="font-bold text-[#0B2148] truncate">{family.name}</p>
                                 </div>
-                                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md shrink-0 transition-colors ${
-                                  isSelected ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700"
-                                }`}>
+                                <span className={`text-[10px] font-bold px-2 py-0.5 rounded-md shrink-0 transition-colors ${isSelected ? "bg-blue-600 text-white" : "bg-slate-100 text-slate-700"
+                                  }`}>
                                   {isSelected ? "Selected ✓" : "Select Part Number ➔"}
                                 </span>
                               </div>
@@ -3249,11 +3428,10 @@ export default function CreateInvoiceOrderPage() {
                         onDragLeave={handleImageDragLeave}
                         onDrop={handleImageDrop}
                         onClick={() => fileInputRef.current?.click()}
-                        className={`p-6 border-2 border-dashed rounded-xl flex flex-col items-center justify-center text-center cursor-pointer transition-all ${
-                          isDraggingImage
-                            ? "border-[#0878F9] bg-blue-50/70"
-                            : "border-slate-300 bg-white hover:bg-slate-50/80"
-                        }`}
+                        className={`p-6 border-2 border-dashed rounded-xl flex flex-col items-center justify-center text-center cursor-pointer transition-all ${isDraggingImage
+                          ? "border-[#0878F9] bg-blue-50/70"
+                          : "border-slate-300 bg-white hover:bg-slate-50/80"
+                          }`}
                       >
                         {isUploadingImage ? (
                           <div className="space-y-1">
@@ -3922,10 +4100,10 @@ export default function CreateInvoiceOrderPage() {
                   <div className="flex items-center gap-4">
                     <div className="w-20 h-20 rounded-xl bg-white border border-slate-300 overflow-hidden flex items-center justify-center shrink-0 shadow-2xs">
                       {editProductForm.imageUrl ? (
-                        <img 
-                          src={getMediaUrl(editProductForm.imageUrl)} 
-                          alt="Product preview" 
-                          className="w-full h-full object-cover" 
+                        <img
+                          src={getMediaUrl(editProductForm.imageUrl)}
+                          alt="Product preview"
+                          className="w-full h-full object-cover"
                         />
                       ) : (
                         <div className="flex flex-col items-center justify-center text-slate-400">

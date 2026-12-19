@@ -552,6 +552,7 @@ export const InvoiceOrderCreateSchema = z.object({
   vendorId: z.string().min(1, "Vendor is required"),
   supplierInvoiceNumber: z.string().min(1, "Vendor Invoice Number is required"),
   invoiceType: z.enum(["PROFORMA", "FINAL_TAX_INVOICE", "CREDIT_NOTE", "DEBIT_NOTE"]).default("FINAL_TAX_INVOICE"),
+  pricingBasis: z.enum(["AS_PER_CUSTOMS", "AS_PER_PRICE"]).optional().default("AS_PER_CUSTOMS"),
   invoiceDate: z.string().optional(),
   currency: z.string().default("ZMW"),
   additionalCharges: z.number().min(0).optional().default(0),
@@ -597,6 +598,11 @@ export const InvoiceOrderVerificationSchema = z.object({
 
 export const InvoiceOrderApprovalSchema = z.object({
   remarks: z.string().optional().nullable(),
+  pricingBasis: z.enum(["AS_PER_CUSTOMS", "AS_PER_PRICE"]).optional(),
+  paymentMode: z.enum(["CREDIT", "PAID", "PARTIALLY_PAID"]).optional(),
+  paymentMethod: z.string().optional().nullable(),
+  paidAmount: z.number().min(0).optional(),
+  paymentReference: z.string().optional().nullable(),
 });
 
 export const InvoiceOrderRejectSchema = z.object({
@@ -1007,13 +1013,19 @@ export const CompanyAssetCreateSchema = z.object({
     "OTHER"
   ]).default("OTHER"),
   expenseType: z.enum(["CAPEX", "OPEX"]).default("CAPEX"),
+  quantity: z.number().int().positive().optional().default(1),
+  sourceMaterialId: z.string().optional().nullable(),
+  sourceMaterialSku: z.string().optional().nullable(),
   manufacturer: z.string().optional().nullable(),
   modelNumber: z.string().optional().nullable(),
   serialNumber: z.string().optional().nullable(),
   purchaseDate: z.string().optional().nullable(),
   purchaseCost: z.number().nonnegative().optional().nullable().default(0),
   vendorId: z.string().optional().nullable(),
+  modeOfPurchase: z.string().optional().nullable(),
   invoiceNumber: z.string().optional().nullable(),
+  invoiceDocumentUrl: z.string().optional().nullable(),
+  invoiceDocumentName: z.string().optional().nullable(),
   warrantyExpiry: z.string().optional().nullable(),
   warrantyDetails: z.string().optional().nullable(),
   location: z.string().optional().nullable(),
@@ -1063,13 +1075,17 @@ export const CompanyAssetUpdateSchema = z.object({
     "OTHER"
   ]).optional(),
   expenseType: z.enum(["CAPEX", "OPEX"]).optional(),
+  quantity: z.number().int().positive().optional(),
   manufacturer: z.string().optional().nullable(),
   modelNumber: z.string().optional().nullable(),
   serialNumber: z.string().optional().nullable(),
   purchaseDate: z.string().optional().nullable(),
   purchaseCost: z.number().nonnegative().optional().nullable(),
   vendorId: z.string().optional().nullable(),
+  modeOfPurchase: z.string().optional().nullable(),
   invoiceNumber: z.string().optional().nullable(),
+  invoiceDocumentUrl: z.string().optional().nullable(),
+  invoiceDocumentName: z.string().optional().nullable(),
   warrantyExpiry: z.string().optional().nullable(),
   warrantyDetails: z.string().optional().nullable(),
   location: z.string().optional().nullable(),

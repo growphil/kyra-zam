@@ -135,6 +135,7 @@ const navItems = [
   { name: "Purchase Requests", href: "/procurement/purchase-requests", icon: ClipboardList, roles: ["PURCHASE_MANAGER", "INVENTORY_MANAGER", "ADMIN", "SUPERADMIN"] },
   { name: "Purchase Orders", href: "/procurement/purchase-orders", icon: FileText, roles: ["PURCHASE_MANAGER", "INVENTORY_MANAGER", "ADMIN", "SUPERADMIN"] },
   { name: "Invoice Orders", href: "/procurement/invoice-orders", icon: FileCheck2, roles: ["PURCHASE_MANAGER", "ACCOUNTANT", "ADMIN", "SUPERADMIN"] },
+  { name: "Invoice Verify", href: "/procurement/invoice-verify", icon: FileCheck2, roles: ["SUPERADMIN"] },
   { name: "Inv Verify", href: "/procurement/invoice-orders/verification", icon: ShieldCheck, roles: ["INVENTORY_MANAGER", "ADMIN", "SUPERADMIN"] },
   { name: "Goods Receipts", href: "/procurement/goods-receipts", icon: Archive, roles: ["PURCHASE_MANAGER", "INVENTORY_MANAGER", "ADMIN", "SUPERADMIN"] },
   { name: "Supplier Invoices", href: "/procurement/purchase-invoices", icon: FileText, roles: ["PURCHASE_MANAGER", "INVENTORY_MANAGER", "ADMIN", "SUPERADMIN"] },
@@ -251,6 +252,7 @@ const groupsConfig = [
       "Purchase Requests",
       "Purchase Orders",
       "Invoice Orders",
+      "Invoice Verify",
       "Inv Verify",
       "Goods Receipts",
       "BOM"

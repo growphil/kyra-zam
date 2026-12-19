@@ -1960,6 +1960,159 @@ export async function adminRoutes(fastify: FastifyInstance) {
     }
   );
 
+  // POST /admin/factory/material-mappings/:id/move-to-asset
+  // Transfer a specified quantity from Material SKU stock to Company Assets (e.g. purchased 3 inverters, move 1 for internal factory use)
+  fastify.post(
+    "/factory/material-mappings/:id/move-to-asset",
+    { preHandler: [requireRoles("ADMIN", "SUPERADMIN")] },
+    async (request, reply) => {
+      const { id } = request.params as { id: string };
+      const body = (request.body as any) || {};
+      const user = request.user as { id: string; name?: string };
+
+      const moveQty = parseInt(String(body.quantity ?? 1), 10);
+      if (isNaN(moveQty) || moveQty <= 0) {
+        return reply.status(400).send({ error: "Quantity to move must be a positive integer (at least 1)." });
+      }
+
+      const allowedCategories = [
+        "MACHINERY",
+        "TESTING_EQUIPMENT",
+        "TOOLING",
+        "IT_HARDWARE",
+        "VEHICLE",
+        "FURNITURE",
+        "SAFETY_EQUIPMENT",
+        "FACILITY",
+        "OTHER"
+      ];
+      const assetCategory = allowedCategories.includes(body.category) ? body.category : "MACHINERY";
+      const expenseType = body.expenseType === "OPEX" ? "OPEX" : "CAPEX";
+      const department = (body.department || "Production").toString().trim();
+      const location = (body.location || "Shop Floor - Line 1").toString().trim();
+      const deductFromStock = body.deductFromStock !== false;
+      const customNotes = typeof body.notes === "string" ? body.notes.trim() : "";
+
+      const material = await prisma.material.findUnique({ where: { id } });
+      if (!material) {
+        return reply.status(404).send({ error: "Material SKU not found." });
+      }
+
+      const willDeduct = deductFromStock && material.quantity > 0;
+      if (deductFromStock && material.quantity > 0 && moveQty > material.quantity) {
+        return reply.status(400).send({
+          error: `Cannot move ${moveQty} ${material.unit || "pcs"} to Company Assets. Only ${material.quantity} ${material.unit || "pcs"} available in stock for "${material.sku}".`
+        });
+      }
+
+      const result = await prisma.$transaction(async (tx) => {
+        let updatedMaterial = material;
+
+        if (willDeduct) {
+          const newQty = material.quantity - moveQty;
+          updatedMaterial = await tx.material.update({
+            where: { id: material.id },
+            data: {
+              quantity: newQty,
+              totalValue: Number((newQty * (material.unitPrice || 0)).toFixed(2))
+            }
+          });
+        }
+
+        // Generate a guaranteed-unique Asset Tag
+        const year = new Date().getFullYear();
+        let assetTag = `AST-${year}-${Math.floor(1000 + Math.random() * 9000)}`;
+        for (let attempt = 0; attempt < 10; attempt++) {
+          const exists = await tx.companyAsset.findUnique({ where: { assetTag } });
+          if (!exists) break;
+          assetTag = `AST-${year}-${Math.floor(1000 + Math.random() * 9000)}`;
+        }
+
+        const unitCost = material.unitPrice || 0;
+        const totalAssetCost = Number((unitCost * moveQty).toFixed(2));
+        const combinedNotes = [
+          `Transferred ${moveQty} ${material.unit || "pcs"} from Material SKU ${material.sku} (${material.name}) for internal company use.`,
+          customNotes
+        ]
+          .filter(Boolean)
+          .join(" ");
+
+        const createdAsset = await tx.companyAsset.create({
+          data: {
+            assetTag,
+            name: material.name,
+            description: material.description || null,
+            category: assetCategory as any,
+            expenseType: expenseType as any,
+            quantity: moveQty,
+            sourceMaterialId: material.id,
+            sourceMaterialSku: material.sku,
+            modelNumber: material.partNumber || material.sku,
+            purchaseDate: new Date(),
+            purchaseCost: totalAssetCost,
+            modeOfPurchase: "INTERNAL_STOCK_TRANSFER",
+            department: department || null,
+            location: location || null,
+            status: "OPERATIONAL",
+            condition: "NEW",
+            notes: combinedNotes,
+            isActive: true
+          }
+        });
+
+        if (willDeduct) {
+          await tx.stockMovement.create({
+            data: {
+              materialId: material.id,
+              quantity: -moveQty,
+              movementType: "ISSUE",
+              source: "COMPANY_ASSET_TRANSFER",
+              referenceId: createdAsset.id,
+              userId: user.id,
+              reason: `Moved ${moveQty} ${material.unit || "pcs"} to Company Asset ${assetTag} (${expenseType}) for internal use`
+            }
+          });
+        }
+
+        await tx.auditLog.create({
+          data: {
+            entityType: "company_asset",
+            entityId: createdAsset.id,
+            actorId: user.id,
+            action: "MATERIAL_MOVED_TO_COMPANY_ASSET",
+            metadata: {
+              assetTag: createdAsset.assetTag,
+              sourceMaterialId: material.id,
+              sourceMaterialSku: material.sku,
+              movedQuantity: moveQty,
+              deductedFromStock: willDeduct,
+              previousStock: material.quantity,
+              remainingStock: updatedMaterial.quantity,
+              expenseType,
+              category: assetCategory
+            }
+          }
+        });
+
+        return {
+          asset: createdAsset,
+          material: updatedMaterial
+        };
+      });
+
+      return {
+        success: true,
+        message: willDeduct
+          ? `Moved ${moveQty} ${material.unit || "pcs"} of "${material.name}" to Company Assets (${result.asset.assetTag}). Remaining stock: ${result.material.quantity}.`
+          : `Registered ${moveQty} ${material.unit || "pcs"} of "${material.name}" in Company Assets (${result.asset.assetTag}).`,
+        asset: result.asset,
+        material: result.material,
+        movedQuantity: moveQty,
+        remainingStock: result.material.quantity
+      };
+    }
+  );
+
   // DELETE /admin/factory/material-mappings/:id
   fastify.delete(
     "/factory/material-mappings/:id",
@@ -2977,6 +3130,95 @@ export async function adminRoutes(fastify: FastifyInstance) {
     }
   );
 
+  // POST /admin/factory/assets/upload-invoice
+  fastify.post(
+    "/factory/assets/upload-invoice",
+    { preHandler: [requireRoles("ADMIN", "SUPERADMIN")] },
+    async (request, reply) => {
+      const data = await request.file();
+      if (!data) {
+        return reply.status(400).send({ error: "No invoice document uploaded" });
+      }
+
+      const originalName = data.filename || "asset-invoice.pdf";
+      const ext = path.extname(originalName).toLowerCase();
+      const allowedExt = [".pdf", ".jpg", ".jpeg", ".png", ".webp"];
+      if (!allowedExt.includes(ext)) {
+        return reply.status(400).send({
+          error: `Unsupported document format "${ext}". Allowed formats: PDF, JPG, JPEG, PNG, WEBP.`
+        });
+      }
+
+      const buffer = await data.toBuffer();
+      const maxSizeBytes = 15 * 1024 * 1024; // 15MB
+      if (buffer.length > maxSizeBytes) {
+        return reply.status(400).send({
+          error: "Invoice document exceeds the 15MB limit."
+        });
+      }
+
+      const user = request.user as { id: string };
+      const uniqueFileName = `asset-invoice-${uuidv4()}${ext}`;
+      const mimeType =
+        data.mimetype ||
+        (ext === ".pdf"
+          ? "application/pdf"
+          : ext === ".png"
+          ? "image/png"
+          : ext === ".webp"
+          ? "image/webp"
+          : "image/jpeg");
+
+      // Prefer AWS S3 when STORAGE_DRIVER=s3 is active; fall back to local public uploads in dev
+      if ((process.env.STORAGE_DRIVER || "").toLowerCase() === "s3") {
+        try {
+          const objectKey = `kyra-zam/company-assets/invoices/${uniqueFileName}`;
+          await StorageService.uploadBuffer(buffer, objectKey, mimeType, { originalName });
+          const media = await prisma.mediaAsset.create({
+            data: {
+              objectKey,
+              bucket: StorageService.getBucketName(),
+              originalName,
+              mimeType,
+              fileExtension: ext,
+              fileSize: buffer.length,
+              category: MediaCategory.FINANCE_INVOICE,
+              visibility: MediaVisibility.PRIVATE,
+              status: MediaUploadStatus.COMPLETED,
+              entityType: "company_asset_invoice",
+              uploadedById: user.id
+            }
+          });
+          return {
+            fileName: originalName,
+            invoiceDocumentUrl: `/media/${media.id}/file`,
+            mediaId: media.id,
+            mimeType,
+            fileSize: buffer.length,
+            storageDriver: "s3"
+          };
+        } catch (s3Err: any) {
+          console.warn("S3 asset invoice upload unavailable, falling back to local uploads:", s3Err?.message || s3Err);
+        }
+      }
+
+      const uploadDir = path.join(process.cwd(), "public", "uploads", "assets", "invoices");
+      if (!fs.existsSync(uploadDir)) {
+        fs.mkdirSync(uploadDir, { recursive: true });
+      }
+      const targetPath = path.join(uploadDir, uniqueFileName);
+      fs.writeFileSync(targetPath, buffer);
+
+      return {
+        fileName: originalName,
+        invoiceDocumentUrl: `/public/uploads/assets/invoices/${uniqueFileName}`,
+        mimeType,
+        fileSize: buffer.length,
+        storageDriver: "local"
+      };
+    }
+  );
+
   // POST /admin/factory/assets
   fastify.post(
     "/factory/assets",
@@ -3030,13 +3272,19 @@ export async function adminRoutes(fastify: FastifyInstance) {
             imageUrls: normalizedImageUrls,
             category: data.category as any,
             expenseType: (data.expenseType || "CAPEX") as any,
+            quantity: data.quantity ?? 1,
+            sourceMaterialId: data.sourceMaterialId || null,
+            sourceMaterialSku: data.sourceMaterialSku || null,
             manufacturer: data.manufacturer?.trim() || null,
             modelNumber: data.modelNumber?.trim() || null,
             serialNumber: data.serialNumber?.trim() || null,
             purchaseDate: data.purchaseDate ? new Date(data.purchaseDate) : null,
             purchaseCost: data.purchaseCost ?? 0,
             vendorId: data.vendorId || null,
+            modeOfPurchase: data.modeOfPurchase?.trim() || null,
             invoiceNumber: data.invoiceNumber?.trim() || null,
+            invoiceDocumentUrl: data.invoiceDocumentUrl?.trim() || null,
+            invoiceDocumentName: data.invoiceDocumentName?.trim() || null,
             warrantyExpiry: data.warrantyExpiry ? new Date(data.warrantyExpiry) : null,
             warrantyDetails: data.warrantyDetails?.trim() || null,
             location: data.location?.trim() || null,
@@ -3136,13 +3384,17 @@ export async function adminRoutes(fastify: FastifyInstance) {
         }
         if (data.category !== undefined) payload.category = data.category as any;
         if (data.expenseType !== undefined) payload.expenseType = data.expenseType as any;
+        if (data.quantity !== undefined) payload.quantity = data.quantity;
         if (data.manufacturer !== undefined) payload.manufacturer = data.manufacturer?.trim() || null;
         if (data.modelNumber !== undefined) payload.modelNumber = data.modelNumber?.trim() || null;
         if (data.serialNumber !== undefined) payload.serialNumber = data.serialNumber?.trim() || null;
         if (data.purchaseDate !== undefined) payload.purchaseDate = data.purchaseDate ? new Date(data.purchaseDate) : null;
         if (data.purchaseCost !== undefined) payload.purchaseCost = data.purchaseCost;
         if (data.vendorId !== undefined) payload.vendorId = data.vendorId || null;
+        if (data.modeOfPurchase !== undefined) payload.modeOfPurchase = data.modeOfPurchase?.trim() || null;
         if (data.invoiceNumber !== undefined) payload.invoiceNumber = data.invoiceNumber?.trim() || null;
+        if (data.invoiceDocumentUrl !== undefined) payload.invoiceDocumentUrl = data.invoiceDocumentUrl?.trim() || null;
+        if (data.invoiceDocumentName !== undefined) payload.invoiceDocumentName = data.invoiceDocumentName?.trim() || null;
         if (data.warrantyExpiry !== undefined) payload.warrantyExpiry = data.warrantyExpiry ? new Date(data.warrantyExpiry) : null;
         if (data.warrantyDetails !== undefined) payload.warrantyDetails = data.warrantyDetails?.trim() || null;
         if (data.location !== undefined) payload.location = data.location?.trim() || null;

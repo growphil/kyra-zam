@@ -4,7 +4,7 @@ import { useState, useEffect } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useSession } from "next-auth/react";
-import api, { getMediaUrl } from "@/lib/api";
+import api, { getMediaUrl, resolveMediaUrl } from "@/lib/api";
 import { toast } from "sonner";
 import {
   FileCheck2,
@@ -63,7 +63,7 @@ export default function InvoiceOrderDetailPage() {
 
   const userRoles = ((session?.user as any)?.roles || []) as string[];
   const currentUserId = (session?.user as any)?.id;
-  const isSuperAdmin = userRoles.includes("SUPERADMIN");
+  const isSuperAdmin = userRoles.includes("SUPERADMIN") || userRoles.includes("ULTRA_ADMIN");
   const isAdmin = userRoles.includes("ADMIN") || isSuperAdmin;
   const isInventoryManager = userRoles.includes("INVENTORY_MANAGER") || roleSlug === "inventory-manager";
   const isAccountant = userRoles.includes("ACCOUNTANT") || isAdmin;
@@ -80,6 +80,12 @@ export default function InvoiceOrderDetailPage() {
 
   // Admin Approval / Rejection Dialog State
   const [isApproveOpen, setIsApproveOpen] = useState(false);
+  const [approvalPricingBasis, setApprovalPricingBasis] = useState<"AS_PER_PRICE" | "AS_PER_CUSTOMS">("AS_PER_CUSTOMS");
+  const [approvalPaymentMode, setApprovalPaymentMode] = useState<"CREDIT" | "PAID" | "PARTIALLY_PAID">("CREDIT");
+  const [approvalPaymentMethod, setApprovalPaymentMethod] = useState("BANK_TRANSFER");
+  const [approvalPaidAmount, setApprovalPaidAmount] = useState<number>(0);
+  const [approvalPaymentReference, setApprovalPaymentReference] = useState("");
+  const [isConfirmApproveAsPerPriceOpen, setIsConfirmApproveAsPerPriceOpen] = useState(false);
   const [isRejectOpen, setIsRejectOpen] = useState(false);
   const [isCorrectionOpen, setIsCorrectionOpen] = useState(false);
   const [approvalRemarks, setApprovalRemarks] = useState("");
@@ -183,6 +189,15 @@ export default function InvoiceOrderDetailPage() {
     mutationFn: () => {
       return api.post(`/crm/procurement/invoice-orders/${id}/approve`, {
         remarks: approvalRemarks.trim() || undefined,
+        pricingBasis: isAdmin ? approvalPricingBasis : undefined,
+        ...(isSuperAdmin
+          ? {
+              paymentMode: approvalPaymentMode,
+              paymentMethod: approvalPaymentMode !== "CREDIT" ? approvalPaymentMethod : undefined,
+              paidAmount: approvalPaymentMode !== "CREDIT" ? Number(approvalPaidAmount || 0) : 0,
+              paymentReference: approvalPaymentMode !== "CREDIT" ? approvalPaymentReference.trim() || undefined : undefined,
+            }
+          : {}),
       });
     },
     onSuccess: () => {
@@ -268,7 +283,7 @@ export default function InvoiceOrderDetailPage() {
       const formData = new FormData();
       formData.append("file", file);
 
-      const res = await api.post("/crm/procurement/products/upload-image", formData, {
+      const res = await api.post("/crm/procurement/invoice-orders/upload-document", formData, {
         headers: { "Content-Type": "multipart/form-data" },
       });
 
@@ -317,8 +332,8 @@ export default function InvoiceOrderDetailPage() {
   }
 
   const isCreator = io.createdById === currentUserId;
-  const canAdminApprove = isAdmin && !isCreator && ["INVENTORY_VERIFIED", "PENDING_ADMIN_APPROVAL"].includes(io.status);
-  const canVerify = (isInventoryManager || isAdmin) && ["PENDING_INVENTORY", "DRAFT", "CORRECTION_REQUIRED", "PENDING_ADMIN_APPROVAL"].includes(io.status);
+  const canAdminApprove = isSuperAdmin && !isCreator && ["PENDING_ADMIN_APPROVAL", "INVENTORY_VERIFIED"].includes(io.status);
+  const canVerify = (isInventoryManager || isAdmin) && io.status === "PENDING_INVENTORY" && Boolean(io.adminApprovedAt);
   const canPostStock = (isAdmin || isInventoryManager) && ["APPROVED", "READY_TO_STOCK", "QC_PENDING", "PARTIALLY_ACCEPTED"].includes(io.status);
 
   return (
@@ -352,6 +367,25 @@ export default function InvoiceOrderDetailPage() {
               >
                 <Edit className="w-4 h-4" />
                 <span>Edit Draft Order</span>
+              </button>
+            )}
+
+            {/* Frozen Lock Badge once Inv Verify & Stocking are completed */}
+            {(io.inventoryVerifiedAt || ["STOCKED", "CLOSED"].includes(io.status)) && (
+              <span className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-[#F4F9FF] text-[#0B2148] border border-[#D8E8FA] text-xs font-bold">
+                🔒 Frozen (Inv Verified &amp; Stocked)
+              </span>
+            )}
+
+            {/* Super Admin Edit Amounts / Upload Invoice / Switch to As per Price — Disabled/Hidden once Inv Verify is completed */}
+            {isSuperAdmin && !io.inventoryVerifiedAt && ["PENDING_INVENTORY", "PENDING_ADMIN_APPROVAL"].includes(io.status) && (
+              <button
+                onClick={() => router.push(`/${roleSlug}/procurement/invoice-orders/create?edit=${io.id}`)}
+                className="flex items-center gap-1.5 px-3.5 py-1.5 bg-[#EAF5FF] hover:bg-[#D8E8FA] text-[#0878F9] border border-[#0878F9]/30 rounded-xl text-xs font-bold shadow-2xs transition-all cursor-pointer"
+                title="Edit amounts, upload supplier invoice & save as As per Price"
+              >
+                <Edit className="w-4 h-4" />
+                <span>Edit &amp; Update Price</span>
               </button>
             )}
 
@@ -395,9 +429,15 @@ export default function InvoiceOrderDetailPage() {
         {/* Status & Timing */}
         <div className="p-4 rounded-2xl border border-[#D8E8FA] bg-white space-y-2">
           <div className="text-[11px] font-semibold text-[#526B91]">Workflow Status</div>
-          <div className="flex items-center gap-2">
+          <div className="flex flex-wrap items-center gap-2">
             <span className="px-2.5 py-1 text-xs font-bold rounded-full bg-[#EAF5FF] text-[#0878F9] border border-[#0878F9]/30">
               {io.status}
+            </span>
+            <span className={`px-2 py-0.5 text-[10px] font-mono font-bold rounded-full border ${io.pricingBasis === "AS_PER_PRICE"
+              ? "bg-[#0878F9] text-white border-[#0878F9]"
+              : "bg-[#F4F9FF] text-[#0B2148] border-[#D8E8FA]"
+              }`}>
+              {io.pricingBasis === "AS_PER_PRICE" ? "As per Price" : "As per Customs"}
             </span>
             <span className="text-[10px] text-[#526B91] font-mono">
               {io.invoiceType}
@@ -424,9 +464,8 @@ export default function InvoiceOrderDetailPage() {
         <div className="p-4 rounded-2xl border border-[#D8E8FA] bg-white space-y-2">
           <div className="text-[11px] font-semibold text-[#526B91] flex items-center justify-between">
             <span>Payment Tracking</span>
-            <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${
-              io.paymentStatus === "PAID" ? "bg-emerald-100 text-emerald-800" : "bg-rose-100 text-rose-800"
-            }`}>
+            <span className={`text-[10px] font-bold px-1.5 py-0.5 rounded ${io.paymentStatus === "PAID" ? "bg-emerald-100 text-emerald-800" : "bg-rose-100 text-rose-800"
+              }`}>
               {io.paymentStatus}
             </span>
           </div>
@@ -458,9 +497,8 @@ export default function InvoiceOrderDetailPage() {
       <div className="flex items-center gap-2 border-b border-[#D8E8FA] pb-2 text-xs font-semibold">
         <button
           onClick={() => setActiveTab("items")}
-          className={`px-3 py-1.5 rounded-xl transition-all ${
-            activeTab === "items" ? "bg-[#0878F9] text-white" : "text-[#526B91] hover:bg-slate-100"
-          }`}
+          className={`px-3 py-1.5 rounded-xl transition-all ${activeTab === "items" ? "bg-[#0878F9] text-white" : "text-[#526B91] hover:bg-slate-100"
+            }`}
         >
           Invoice Line Items ({io.items?.length || 0})
         </button>
@@ -470,9 +508,8 @@ export default function InvoiceOrderDetailPage() {
             setActiveTab("verification");
             initVerificationState();
           }}
-          className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1 ${
-            activeTab === "verification" ? "bg-[#0878F9] text-white" : "text-[#526B91] hover:bg-slate-100"
-          }`}
+          className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1 ${activeTab === "verification" ? "bg-[#0878F9] text-white" : "text-[#526B91] hover:bg-slate-100"
+            }`}
         >
           <CheckCircle2 className="w-3.5 h-3.5" />
           <span>Physical Verification Workbench</span>
@@ -480,9 +517,8 @@ export default function InvoiceOrderDetailPage() {
 
         <button
           onClick={() => setActiveTab("payments")}
-          className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1 ${
-            activeTab === "payments" ? "bg-[#0878F9] text-white" : "text-[#526B91] hover:bg-slate-100"
-          }`}
+          className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1 ${activeTab === "payments" ? "bg-[#0878F9] text-white" : "text-[#526B91] hover:bg-slate-100"
+            }`}
         >
           <DollarSign className="w-3.5 h-3.5" />
           <span>Payments ({io.payments?.length || 0})</span>
@@ -490,9 +526,8 @@ export default function InvoiceOrderDetailPage() {
 
         <button
           onClick={() => setActiveTab("documents")}
-          className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1 ${
-            activeTab === "documents" ? "bg-[#0878F9] text-white" : "text-[#526B91] hover:bg-slate-100"
-          }`}
+          className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1 ${activeTab === "documents" ? "bg-[#0878F9] text-white" : "text-[#526B91] hover:bg-slate-100"
+            }`}
         >
           <Paperclip className="w-3.5 h-3.5" />
           <span>Documents & Proofs ({io.documents?.length || 0})</span>
@@ -500,9 +535,8 @@ export default function InvoiceOrderDetailPage() {
 
         <button
           onClick={() => setActiveTab("audit")}
-          className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1 ${
-            activeTab === "audit" ? "bg-[#0878F9] text-white" : "text-[#526B91] hover:bg-slate-100"
-          }`}
+          className={`px-3 py-1.5 rounded-xl transition-all flex items-center gap-1 ${activeTab === "audit" ? "bg-[#0878F9] text-white" : "text-[#526B91] hover:bg-slate-100"
+            }`}
         >
           <History className="w-3.5 h-3.5" />
           <span>Audit Log ({io.auditLogs?.length || 0})</span>
@@ -548,9 +582,8 @@ export default function InvoiceOrderDetailPage() {
                         {line.product?.partNumber && <span>Part: {line.product.partNumber}</span>}
                         {line.material?.sku && <span className="font-mono">SKU: {line.material.sku}</span>}
                         {line.batchNumber && <span className="font-mono bg-slate-100 px-1 rounded">Batch: {line.batchNumber}</span>}
-                        <span className={`px-1 py-0.2 rounded font-bold ${
-                          line.material?.materialType === "QTZ" ? "bg-amber-100 text-amber-800" : "bg-emerald-50 text-emerald-700"
-                        }`}>
+                        <span className={`px-1 py-0.2 rounded font-bold ${line.material?.materialType === "QTZ" ? "bg-amber-100 text-amber-800" : "bg-emerald-50 text-emerald-700"
+                          }`}>
                           {line.material?.materialType || "NQZ"}
                         </span>
                       </div>
@@ -695,18 +728,17 @@ export default function InvoiceOrderDetailPage() {
                 </div>
 
                 <div className="flex items-center gap-2">
-                  <span className={`text-xs font-bold px-2.5 py-1 rounded-xl border ${
-                    allLinesMatch
-                      ? "bg-emerald-50 text-emerald-700 border-emerald-200"
-                      : hasAnyMismatch
+                  <span className={`text-xs font-bold px-2.5 py-1 rounded-xl border ${allLinesMatch
+                    ? "bg-emerald-50 text-emerald-700 border-emerald-200"
+                    : hasAnyMismatch
                       ? "bg-red-50 text-red-700 border-red-200"
                       : "bg-[#F4F9FF] text-[#0878F9] border-[#D8E8FA]"
-                  }`}>
+                    }`}>
                     {allLinesMatch
                       ? "✓ All Quantities Matched"
                       : hasAnyMismatch
-                      ? "❌ Quantity Mismatch Detected"
-                      : "Pending Counts..."}
+                        ? "❌ Quantity Mismatch Detected"
+                        : "Pending Counts..."}
                   </span>
                 </div>
               </div>
@@ -812,13 +844,12 @@ export default function InvoiceOrderDetailPage() {
                                 }));
                               }}
                               placeholder="0"
-                              className={`w-24 px-2.5 py-1.5 text-center font-mono font-bold text-xs rounded-lg border ${
-                                isMatched
-                                  ? "bg-emerald-50 border-emerald-300 text-emerald-800 focus:bg-white"
-                                  : isMismatched
+                              className={`w-24 px-2.5 py-1.5 text-center font-mono font-bold text-xs rounded-lg border ${isMatched
+                                ? "bg-emerald-50 border-emerald-300 text-emerald-800 focus:bg-white"
+                                : isMismatched
                                   ? "bg-red-50 border-red-300 text-red-800 focus:bg-white"
                                   : "bg-[#F8FAFC] border-[#D8E8FA] text-[#0B2148] focus:bg-white focus:border-[#0878F9]"
-                              } focus:outline-none`}
+                                } focus:outline-none`}
                             />
                           </td>
 
@@ -924,11 +955,10 @@ export default function InvoiceOrderDetailPage() {
                       }
                       verifyMutation.mutate(false);
                     }}
-                    className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold transition-all shadow-xs ${
-                      allLinesMatch && !verifyMutation.isPending
-                        ? "bg-[#0878F9] hover:bg-[#0667DB] text-white cursor-pointer"
-                        : "bg-slate-200 text-slate-400 border border-slate-300 cursor-not-allowed opacity-60"
-                    }`}
+                    className={`flex items-center gap-2 px-5 py-2.5 rounded-xl text-xs font-bold transition-all shadow-xs ${allLinesMatch && !verifyMutation.isPending
+                      ? "bg-[#0878F9] hover:bg-[#0667DB] text-white cursor-pointer"
+                      : "bg-slate-200 text-slate-400 border border-slate-300 cursor-not-allowed opacity-60"
+                      }`}
                   >
                     {verifyMutation.isPending ? (
                       <Loader2 className="w-4 h-4 animate-spin" />
@@ -1065,15 +1095,21 @@ export default function InvoiceOrderDetailPage() {
                     </div>
                   </div>
 
-                  <a
-                    href={getMediaUrl(doc.fileReference)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="p-1.5 hover:bg-[#EAF5FF] text-[#0878F9] rounded-lg transition-colors ml-2 shrink-0"
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        const url = await resolveMediaUrl(doc.fileReference);
+                        if (url) window.open(url, "_blank", "noopener,noreferrer");
+                      } catch {
+                        toast.error("Failed to open document");
+                      }
+                    }}
+                    className="p-1.5 hover:bg-[#EAF5FF] text-[#0878F9] rounded-lg transition-colors ml-2 shrink-0 cursor-pointer"
                     title="View Document"
                   >
                     <ExternalLink className="w-4 h-4" />
-                  </a>
+                  </button>
                 </div>
               ))}
             </div>
@@ -1081,48 +1117,425 @@ export default function InvoiceOrderDetailPage() {
         </div>
       )}
 
-      {/* TAB CONTENT 5: AUDIT LOG */}
-      {activeTab === "audit" && (
-        <div className="rounded-2xl border border-[#D8E8FA] bg-white p-5 space-y-4">
-          <h3 className="text-xs font-bold uppercase tracking-wider text-[#0878F9] flex items-center gap-1.5 border-b border-[#D8E8FA] pb-3">
-            <History className="w-4 h-4" />
-            <span>Immutable Audit Trail & Action History</span>
-          </h3>
+      {/* TAB CONTENT 5: AUDIT LOG — CONNECTED WORKFLOW TIMELINE (WIREFLOW) */}
+      {activeTab === "audit" && (() => {
+        const rawLogs: any[] = io.auditLogs || [];
+        // Sort chronologically (oldest first) so the wireflow reads naturally from start -> completion
+        const timelineLogs = [...rawLogs].sort(
+          (a, b) => new Date(a.timestamp).getTime() - new Date(b.timestamp).getTime()
+        );
 
-          <div className="space-y-3">
-            {(io.auditLogs || []).map((log: any) => (
-              <div key={log.id} className="p-3 rounded-xl border border-[#D8E8FA] bg-[#F8FAFC] flex items-start justify-between gap-3 text-xs">
-                <div>
-                  <div className="font-bold text-[#0B2148] font-mono">{log.action}</div>
-                  <div className="text-[11px] text-[#526B91] mt-0.5">
-                    Actor: <span className="font-semibold text-[#0B2148]">{log.actor?.name}</span> ({log.actor?.email})
-                  </div>
-                  {log.metadata && (
-                    <pre className="text-[10px] text-slate-600 bg-white p-2 rounded border border-[#D8E8FA] mt-1.5 overflow-x-auto max-w-xl">
-                      {JSON.stringify(log.metadata, null, 2)}
-                    </pre>
-                  )}
-                </div>
-                <div className="text-[10px] text-[#526B91] font-mono shrink-0">
-                  {new Date(log.timestamp).toLocaleString()}
-                </div>
+        const formatStatusLabel = (s?: string | null) => {
+          if (!s) return "";
+          const map: Record<string, string> = {
+            DRAFT: "Draft",
+            PENDING_ADMIN_APPROVAL: "Pending Super Admin Verify",
+            PENDING_INVENTORY: "Pending Inv Verify",
+            INVENTORY_VERIFIED: "Inv Verified",
+            APPROVED: "Approved",
+            STOCKED: "Stocked & Frozen",
+            CLOSED: "Closed",
+            REJECTED: "Rejected",
+            CORRECTION_REQUIRED: "Correction Required",
+            AS_PER_CUSTOMS: "As per Customs",
+            AS_PER_PRICE: "As per Price",
+          };
+          return map[s] || s.replace(/_/g, " ");
+        };
+
+        const getActionMeta = (action: string) => {
+          switch (action) {
+            case "INVOICE_ORDER_CREATED":
+              return { title: "Invoice Order Created", stepTag: "Created", icon: FileText };
+            case "INVOICE_ORDER_UPDATED":
+              return { title: "Invoice Order Edited & Updated", stepTag: "Updated", icon: Edit };
+            case "INVOICE_ORDER_SUBMITTED":
+              return { title: "Submitted for Super Admin Verify", stepTag: "Submitted", icon: Upload };
+            case "INVOICE_ORDER_APPROVED_FOR_VERIFICATION":
+              return { title: "Super Admin Verified & Released to Inv Verify", stepTag: "Super Admin Verify", icon: ShieldCheck };
+            case "INVOICE_ORDER_APPROVED":
+              return { title: "Invoice Order Approved", stepTag: "Approved", icon: Check };
+            case "INVOICE_ORDER_VERIFIED":
+              return { title: "Physical Inventory Verification Recorded", stepTag: "Inv Verify", icon: ShieldCheck };
+            case "INVOICE_ORDER_VERIFIED_AND_STOCKED":
+              return { title: "Inv Verify Completed & Stock Auto-Posted (Frozen)", stepTag: "Stocked & Frozen", icon: Boxes };
+            case "INVOICE_ORDER_STOCK_POSTED":
+              return { title: "Stock Posted to Inventory", stepTag: "Stock Posted", icon: Boxes };
+            case "INVOICE_PAYMENT_RECORDED":
+              return { title: "Supplier Payment Recorded", stepTag: "Payment", icon: CreditCard };
+            case "INVOICE_DOCUMENT_UPLOADED":
+              return { title: "Supporting Document Attached", stepTag: "Document", icon: Paperclip };
+            case "INVOICE_ORDER_CORRECTION_REQUESTED":
+              return { title: "Correction Requested", stepTag: "Correction", icon: AlertTriangle };
+            case "INVOICE_ORDER_REJECTED":
+              return { title: "Invoice Order Rejected", stepTag: "Rejected", icon: X };
+            default:
+              return { title: action.replace(/_/g, " "), stepTag: "Event", icon: History };
+          }
+        };
+
+        const extractHumanChips = (log: any): { label: string; value: string; highlight?: boolean }[] => {
+          const m = log.metadata || {};
+          const chips: { label: string; value: string; highlight?: boolean }[] = [];
+
+          if (m.pricingBasis) {
+            chips.push({ label: "Pricing Basis", value: formatStatusLabel(m.pricingBasis), highlight: m.pricingBasis === "AS_PER_PRICE" });
+          }
+          if (m.grandTotal !== undefined && m.grandTotal !== null) {
+            chips.push({ label: "Grand Total", value: `${io.currency} ${Number(m.grandTotal).toLocaleString(undefined, { minimumFractionDigits: 2 })}`, highlight: true });
+          }
+          if (m.amount !== undefined && m.amount !== null) {
+            chips.push({ label: "Paid Now", value: `${io.currency} ${Number(m.amount).toLocaleString(undefined, { minimumFractionDigits: 2 })}`, highlight: true });
+          }
+          if (m.method) {
+            chips.push({ label: "Method", value: String(m.method).replace(/_/g, " ") });
+          }
+          if (m.newPaid !== undefined && m.newPaid !== null) {
+            chips.push({ label: "Total Paid", value: `${io.currency} ${Number(m.newPaid).toLocaleString(undefined, { minimumFractionDigits: 2 })}` });
+          }
+          if (m.newOutstanding !== undefined && m.newOutstanding !== null) {
+            chips.push({ label: "Balance Due", value: `${io.currency} ${Number(m.newOutstanding).toLocaleString(undefined, { minimumFractionDigits: 2 })}` });
+          }
+          if (m.newPaymentStatus) {
+            chips.push({ label: "Payment Status", value: formatStatusLabel(m.newPaymentStatus), highlight: m.newPaymentStatus === "PAID" });
+          }
+          if (m.totalPostedQuantity !== undefined && m.totalPostedQuantity !== null) {
+            chips.push({ label: "Units Posted to Stock", value: `${m.totalPostedQuantity} unit(s)`, highlight: true });
+          }
+          if (m.totalAutoPostedQty !== undefined && m.totalAutoPostedQty !== null) {
+            chips.push({ label: "Units Auto-Stocked", value: `${m.totalAutoPostedQty} unit(s)`, highlight: true });
+          }
+          if (m.grnNumber) {
+            chips.push({ label: "GRN Ref", value: m.grnNumber });
+          }
+          if (m.fileName) {
+            chips.push({ label: "File", value: m.fileName });
+          }
+          if (m.documentType) {
+            chips.push({ label: "Doc Type", value: String(m.documentType).replace(/_/g, " ") });
+          }
+          if (m.discrepancySummary) {
+            chips.push({ label: "Inspection Result", value: m.discrepancySummary });
+          }
+          if (m.isDraft === true) {
+            chips.push({ label: "Mode", value: "Saved Draft" });
+          }
+          if (m.frozen) {
+            chips.push({ label: "Lock State", value: "Permanently Frozen", highlight: true });
+          }
+          if (m.reason) {
+            chips.push({ label: "Reason", value: m.reason });
+          }
+          if (m.remarks) {
+            chips.push({ label: "Remarks", value: m.remarks });
+          }
+          return chips;
+        };
+
+        return (
+          <div className="rounded-2xl border border-[#D8E8FA] bg-white p-5 sm:p-6 space-y-5 shadow-2xs">
+            <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#D8E8FA] pb-3.5">
+              <div>
+                <h3 className="text-xs font-bold uppercase tracking-wider text-[#0878F9] flex items-center gap-1.5">
+                  <History className="w-4 h-4" />
+                  <span>Invoice Order Workflow Timeline &amp; Audit Trail</span>
+                </h3>
+                <p className="text-[11px] text-[#526B91] mt-0.5">
+                  End-to-end connected history of creation, verification, stock posting, and settlement events.
+                </p>
               </div>
-            ))}
+              <span className="px-2.5 py-1 rounded-full bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA] text-[10px] font-mono font-bold">
+                {timelineLogs.length} Workflow Step{timelineLogs.length === 1 ? "" : "s"}
+              </span>
+            </div>
+
+            {timelineLogs.length === 0 ? (
+              <div className="py-10 text-center text-xs text-[#526B91]">
+                No workflow activity recorded yet for this Invoice Order.
+              </div>
+            ) : (
+              <div className="relative pl-1 sm:pl-2">
+                {timelineLogs.map((log: any, idx: number) => {
+                  const isLast = idx === timelineLogs.length - 1;
+                  const meta = getActionMeta(log.action);
+                  const StepIcon = meta.icon;
+                  const chips = extractHumanChips(log);
+                  const hasTransition = log.prevStatus && log.newStatus && log.prevStatus !== log.newStatus;
+
+                  return (
+                    <div key={log.id || idx} className="relative flex gap-4 pb-6 last:pb-0">
+                      {/* Vertical Wireflow Connector Line */}
+                      {!isLast && (
+                        <div
+                          className="absolute left-[19px] top-10 bottom-0 w-0.5 bg-[#D8E8FA]"
+                          aria-hidden="true"
+                        />
+                      )}
+
+                      {/* Connected Step Node */}
+                      <div className="relative z-10 flex flex-col items-center shrink-0">
+                        <div
+                          className={`w-10 h-10 rounded-xl border-2 flex items-center justify-center shadow-2xs ${
+                            isLast
+                              ? "bg-[#0878F9] border-[#0878F9] text-white"
+                              : "bg-[#EAF5FF] border-[#0878F9]/40 text-[#0878F9]"
+                          }`}
+                        >
+                          <StepIcon className="w-4 h-4" />
+                        </div>
+                        <span className="mt-1 text-[9px] font-mono font-bold text-[#526B91]">
+                          #{idx + 1}
+                        </span>
+                      </div>
+
+                      {/* Event Card */}
+                      <div className="flex-1 min-w-0 rounded-2xl border border-[#D8E8FA] bg-[#F8FBFF] hover:border-[#0878F9]/40 transition-colors p-4 space-y-2.5">
+                        {/* Top Header: Title + Timestamp */}
+                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <span className="text-xs sm:text-sm font-bold text-[#0B2148]">
+                              {meta.title}
+                            </span>
+                            <span className="px-2 py-0.5 rounded-full bg-white text-[#0878F9] border border-[#D8E8FA] text-[10px] font-semibold">
+                              {meta.stepTag}
+                            </span>
+                          </div>
+                          <span className="text-[11px] font-mono text-[#526B91] shrink-0">
+                            {new Date(log.timestamp).toLocaleString()}
+                          </span>
+                        </div>
+
+                        {/* Status Wireflow Transition Pill (From -> To) */}
+                        {hasTransition && (
+                          <div className="inline-flex flex-wrap items-center gap-1.5 px-2.5 py-1 rounded-lg bg-white border border-[#D8E8FA] text-[11px]">
+                            <span className="font-semibold text-[#526B91]">
+                              {formatStatusLabel(log.prevStatus)}
+                            </span>
+                            <span className="text-[#0878F9] font-bold">→</span>
+                            <span className="font-bold text-[#0878F9]">
+                              {formatStatusLabel(log.newStatus)}
+                            </span>
+                          </div>
+                        )}
+
+                        {/* Actor Line */}
+                        <div className="text-[11px] text-[#526B91] flex items-center gap-1.5">
+                          <span>By</span>
+                          <span className="font-bold text-[#0B2148]">
+                            {log.actor?.name || "System"}
+                          </span>
+                          {log.actor?.email && (
+                            <span className="text-[#8A9EB5]">({log.actor.email})</span>
+                          )}
+                        </div>
+
+                        {/* Human-Readable Detail Chips (No raw JSON) */}
+                        {chips.length > 0 && (
+                          <div className="flex flex-wrap gap-2 pt-1.5 border-t border-[#D8E8FA]/70">
+                            {chips.map((chip, cIdx) => (
+                              <div
+                                key={cIdx}
+                                className={`inline-flex items-center gap-1.5 px-2.5 py-1 rounded-lg border text-[11px] ${
+                                  chip.highlight
+                                    ? "bg-[#EAF5FF] border-[#0878F9]/30 text-[#0B2148]"
+                                    : "bg-white border-[#D8E8FA] text-[#0B2148]"
+                                }`}
+                              >
+                                <span className="text-[#526B91] font-medium">{chip.label}:</span>
+                                <span className={`font-bold ${chip.highlight ? "text-[#0878F9]" : "text-[#0B2148]"}`}>
+                                  {chip.value}
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            )}
           </div>
-        </div>
-      )}
+        );
+      })()}
 
       {/* MODAL 1: ADMIN APPROVE CONFIRMATION */}
       {isApproveOpen && (
         <div className="fixed inset-0 z-50 bg-black/40 backdrop-blur-xs flex items-center justify-center p-4">
-          <div className="bg-white rounded-2xl border border-[#D8E8FA] shadow-2xl p-6 max-w-md w-full space-y-4">
+          <div className="bg-white rounded-2xl border border-[#D8E8FA] shadow-2xl p-6 max-w-lg w-full max-h-[90vh] overflow-y-auto space-y-4">
             <h3 className="text-sm font-bold text-[#0B2148] flex items-center gap-2">
               <Check className="w-5 h-5 text-emerald-600" />
-              <span>Authorize & Approve Invoice Order</span>
+              <span>Super Admin Verify &amp; Approve Invoice Order</span>
             </h3>
             <p className="text-xs text-[#526B91]">
-              Authorizing IO <span className="font-bold text-[#0B2148]">{io.ioNumber}</span>. This will approve physical counts and generate Goods Receipt Notes. If components require Quality Threshold inspection (QTZ), they will be quarantined under QC_PENDING.
+              {io.status === "PENDING_ADMIN_APPROVAL" && !io.inventoryVerifiedAt ? (
+                <>
+                  Verifying IO <span className="font-bold text-[#0B2148]">{io.ioNumber}</span> will send it to{" "}
+                  <span className="font-bold text-[#0878F9]">Inv Verify</span>. Once Inv Verify completes, stock is automatically posted to Inventory and this Invoice Order is permanently frozen.
+                </>
+              ) : (
+                <>
+                  Verifying IO <span className="font-bold text-[#0B2148]">{io.ioNumber}</span> will finalize approval and prepare it for stock completion.
+                </>
+              )}
             </p>
+            {isAdmin && (
+              <div className="p-3 rounded-xl bg-[#F4F9FF] border border-[#D8E8FA] space-y-2.5">
+                <div className="flex items-center justify-between">
+                  <span className="text-[11px] font-bold text-[#0B2148]">Save Pricing Basis on Approval:</span>
+                  {isSuperAdmin && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setIsApproveOpen(false);
+                        router.push(`/${roleSlug}/procurement/invoice-orders/create?edit=${io.id}`);
+                      }}
+                      className="text-[11px] font-bold text-[#0878F9] hover:underline cursor-pointer"
+                    >
+                      Edit Amounts / Upload Invoice →
+                    </button>
+                  )}
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setApprovalPricingBasis("AS_PER_CUSTOMS")}
+                    className={`py-2 px-3 rounded-xl text-xs font-bold border transition-all cursor-pointer ${approvalPricingBasis === "AS_PER_CUSTOMS"
+                      ? "bg-[#EAF5FF] text-[#0878F9] border-[#0878F9]"
+                      : "bg-white text-[#526B91] border-[#D8E8FA]"
+                      }`}
+                  >
+                    As per Customs
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      if (approvalPricingBasis !== "AS_PER_PRICE") {
+                        setIsConfirmApproveAsPerPriceOpen(true);
+                      }
+                    }}
+                    className={`py-2 px-3 rounded-xl text-xs font-bold border transition-all cursor-pointer ${approvalPricingBasis === "AS_PER_PRICE"
+                      ? "bg-[#0878F9] text-white border-[#0878F9]"
+                      : "bg-white text-[#526B91] border-[#D8E8FA]"
+                      }`}
+                  >
+                    As per Price
+                  </button>
+                </div>
+              </div>
+            )}
+
+            {/* Confirmation Popup when Admin / SuperAdmin selects "As per Price" in Approval Modal */}
+            {isConfirmApproveAsPerPriceOpen && (
+              <div className="fixed inset-0 z-[70] flex items-center justify-center p-4 bg-[#061B3A]/60 backdrop-blur-xs">
+                <div className="bg-white rounded-2xl border border-[#D8E8FA] shadow-2xl max-w-md w-full p-6 space-y-4">
+                  <div className="flex items-start gap-3">
+                    <div className="w-10 h-10 rounded-xl bg-[#EAF5FF] border border-[#D8E8FA] flex items-center justify-center text-[#0878F9] shrink-0">
+                      <Info className="w-5 h-5" />
+                    </div>
+                    <div>
+                      <h4 className="text-sm font-bold text-[#0B2148]">
+                        Confirm Switch to &quot;As per Price&quot;?
+                      </h4>
+                      <p className="text-xs text-[#526B91] mt-1 leading-relaxed">
+                        Are you sure you want to change IO <strong className="text-[#0B2148]">{io.ioNumber}</strong> from <strong className="text-[#0B2148]">As per Customs</strong> to <strong className="text-[#0878F9]">As per Price</strong>?
+                      </p>
+                    </div>
+                  </div>
+                  <div className="flex items-center justify-end gap-2 pt-2 border-t border-[#D8E8FA]">
+                    <button
+                      type="button"
+                      onClick={() => setIsConfirmApproveAsPerPriceOpen(false)}
+                      className="px-4 py-2 rounded-xl text-xs font-semibold text-[#526B91] hover:text-[#0B2148] bg-[#F4F9FF] hover:bg-[#EAF5FF] border border-[#D8E8FA] transition-colors cursor-pointer"
+                    >
+                      No, Cancel
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setApprovalPricingBasis("AS_PER_PRICE");
+                        setIsConfirmApproveAsPerPriceOpen(false);
+                        toast.success('Pricing Basis changed to "As per Price"');
+                      }}
+                      className="px-4 py-2 rounded-xl text-xs font-bold text-white bg-[#0878F9] hover:bg-[#0667DB] transition-colors shadow-xs cursor-pointer"
+                    >
+                      Yes, Change to As per Price
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+            {/* Super Admin Payment Terms & Settlement Details during Approval */}
+            {isSuperAdmin && (
+              <div className="p-3.5 rounded-xl bg-[#F4F9FF] border border-[#D8E8FA] space-y-3">
+                <div className="text-[11px] font-bold text-[#0B2148] uppercase tracking-wider">
+                  Payment Terms &amp; Settlement Details
+                </div>
+                <div className="grid grid-cols-3 gap-1.5">
+                  {(["CREDIT", "PAID", "PARTIALLY_PAID"] as const).map((mode) => (
+                    <button
+                      key={mode}
+                      type="button"
+                      onClick={() => {
+                        setApprovalPaymentMode(mode);
+                        if (mode === "PAID") setApprovalPaidAmount(Number(io.grandTotal || 0));
+                        else if (mode === "CREDIT") setApprovalPaidAmount(0);
+                      }}
+                      className={`py-2 px-2 rounded-xl text-[11px] font-bold border transition-all cursor-pointer ${
+                        approvalPaymentMode === mode
+                          ? "bg-[#0878F9] text-white border-[#0878F9]"
+                          : "bg-white text-[#526B91] border-[#D8E8FA] hover:bg-[#EAF5FF]"
+                      }`}
+                    >
+                      {mode === "CREDIT" ? "Credit" : mode === "PAID" ? "Full Paid" : "Partial"}
+                    </button>
+                  ))}
+                </div>
+                {approvalPaymentMode !== "CREDIT" && (
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                    <div>
+                      <label className="block text-[10px] font-bold text-[#526B91] uppercase mb-1">Payment Method</label>
+                      <select
+                        value={approvalPaymentMethod}
+                        onChange={(e) => setApprovalPaymentMethod(e.target.value)}
+                        className="w-full text-xs bg-white border border-[#D8E8FA] rounded-lg px-2.5 py-1.5 font-semibold text-[#0B2148]"
+                      >
+                        <option value="BANK_TRANSFER">Bank Transfer</option>
+                        <option value="UPI">UPI</option>
+                        <option value="CASH">Cash</option>
+                        <option value="CHEQUE">Cheque</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="block text-[10px] font-bold text-[#526B91] uppercase mb-1">
+                        Paid Amount ({io.currency})
+                      </label>
+                      <input
+                        type="number"
+                        min="0"
+                        step="0.01"
+                        value={approvalPaidAmount}
+                        onChange={(e) => setApprovalPaidAmount(parseFloat(e.target.value) || 0)}
+                        className="w-full text-xs bg-white border border-[#D8E8FA] rounded-lg px-2.5 py-1.5 font-mono font-bold text-[#0B2148]"
+                      />
+                    </div>
+                    <div className="sm:col-span-2">
+                      <label className="block text-[10px] font-bold text-[#526B91] uppercase mb-1">
+                        UTR / Transaction Reference
+                      </label>
+                      <input
+                        type="text"
+                        value={approvalPaymentReference}
+                        onChange={(e) => setApprovalPaymentReference(e.target.value)}
+                        placeholder="e.g. UTR99441188"
+                        className="w-full text-xs bg-white border border-[#D8E8FA] rounded-lg px-2.5 py-1.5 font-mono text-[#0B2148]"
+                      />
+                    </div>
+                  </div>
+                )}
+              </div>
+            )}
+
             <div>
               <label className="block text-[11px] font-semibold text-[#0B2148] mb-1">
                 Approval Remarks (Optional):

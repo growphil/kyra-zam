@@ -246,6 +246,15 @@ export default function FactorySettingsTab() {
   const [materialFormDescription, setMaterialFormDescription] = useState("");
   const [materialFormIsActive, setMaterialFormIsActive] = useState(true);
 
+  // Move Material Qty to Company Asset state (inside Add / Edit Material SKU modal)
+  const [moveToAssetEnabled, setMoveToAssetEnabled] = useState(false);
+  const [moveAssetQty, setMoveAssetQty] = useState<number | string>(1);
+  const [moveAssetCategory, setMoveAssetCategory] = useState("MACHINERY");
+  const [moveAssetExpenseType, setMoveAssetExpenseType] = useState<"CAPEX" | "OPEX">("CAPEX");
+  const [moveAssetDepartment, setMoveAssetDepartment] = useState("Production");
+  const [moveAssetLocation, setMoveAssetLocation] = useState("Shop Floor - Line 1");
+  const [moveAssetNotes, setMoveAssetNotes] = useState("");
+
   // Deleted Categories tracking (persisted so preset categories can also be deleted)
   const [deletedCategoryNames, setDeletedCategoryNames] = useState<string[]>(() => {
     if (typeof window !== "undefined") {
@@ -528,19 +537,92 @@ export default function FactorySettingsTab() {
     }
   });
 
+  // Move Material Quantity to Company Asset Mutation
+  const moveMaterialToAssetMutation = useMutation({
+    mutationFn: async ({
+      materialId,
+      quantity,
+      category,
+      expenseType,
+      department,
+      location,
+      notes,
+      deductFromStock
+    }: {
+      materialId: string;
+      quantity: number;
+      category: string;
+      expenseType: "CAPEX" | "OPEX";
+      department: string;
+      location: string;
+      notes: string;
+      deductFromStock: boolean;
+    }) => {
+      const res = await api.post(`/admin/factory/material-mappings/${materialId}/move-to-asset`, {
+        quantity,
+        category,
+        expenseType,
+        department,
+        location,
+        notes,
+        deductFromStock
+      });
+      return res.data;
+    },
+    onSuccess: (data: any) => {
+      queryClient.invalidateQueries({ queryKey: ["admin-factory-materials"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-factory-assets"] });
+      queryClient.invalidateQueries({ queryKey: ["admin-factory-overview"] });
+      toast.success(data?.message || "Moved quantity to Company Assets successfully");
+      setMoveToAssetEnabled(false);
+      setMoveAssetQty(1);
+      setMoveAssetNotes("");
+      if (data?.material && selectedMaterial && data.material.id === selectedMaterial.id) {
+        setSelectedMaterial((prev: any) => (prev ? { ...prev, quantity: data.material.quantity } : prev));
+      }
+    },
+    onError: (err: any) => {
+      toast.error(err?.response?.data?.error || err?.response?.data?.message || "Failed to move quantity to Company Assets");
+    }
+  });
+
   // Save Material Mapping
   const saveMaterialMutation = useMutation({
-    mutationFn: (data: any) => {
+    mutationFn: async (data: any) => {
       if (selectedMaterial) {
-        return api.patch(`/admin/factory/material-mappings/${selectedMaterial.id}`, data);
+        const res = await api.patch(`/admin/factory/material-mappings/${selectedMaterial.id}`, data);
+        return res.data;
       }
-      return api.post("/admin/factory/material-mappings", data);
+      const res = await api.post("/admin/factory/material-mappings", data);
+      return res.data;
     },
-    onSuccess: () => {
+    onSuccess: async (savedMaterial: any) => {
       queryClient.invalidateQueries({ queryKey: ["admin-factory-materials"] });
       queryClient.invalidateQueries({ queryKey: ["admin-factory-categories"] });
       queryClient.invalidateQueries({ queryKey: ["admin-factory-overview"] });
-      toast.success(selectedMaterial ? "Material Part Number updated" : "Material Part Number registered");
+
+      // If user enabled "Move Quantity to Company Asset", execute the transfer right after saving
+      const parsedMoveQty = parseInt(String(moveAssetQty), 10);
+      if (moveToAssetEnabled && savedMaterial?.id && parsedMoveQty > 0) {
+        try {
+          await moveMaterialToAssetMutation.mutateAsync({
+            materialId: savedMaterial.id,
+            quantity: parsedMoveQty,
+            category: moveAssetCategory,
+            expenseType: moveAssetExpenseType,
+            department: moveAssetDepartment,
+            location: moveAssetLocation,
+            notes: moveAssetNotes,
+            deductFromStock: (savedMaterial.quantity ?? selectedMaterial?.quantity ?? 0) > 0
+          });
+        } catch {
+          // Error toast already handled by moveMaterialToAssetMutation
+          return;
+        }
+      } else {
+        toast.success(selectedMaterial ? "Material Part Number updated" : "Material Part Number registered");
+      }
+
       setIsMaterialModalOpen(false);
       setSelectedMaterial(null);
     },
@@ -1124,6 +1206,13 @@ export default function FactorySettingsTab() {
     setMaterialTypeValue((material?.materialType as "QTZ" | "NQZ") || "QTZ");
     setIsInlineCategoryOpen(false);
     setInlineCategoryName("");
+    setMoveToAssetEnabled(false);
+    setMoveAssetQty(1);
+    setMoveAssetCategory("MACHINERY");
+    setMoveAssetExpenseType("CAPEX");
+    setMoveAssetDepartment("Production");
+    setMoveAssetLocation("Shop Floor - Line 1");
+    setMoveAssetNotes("");
     setIsMaterialModalOpen(true);
   };
 
@@ -1183,6 +1272,20 @@ export default function FactorySettingsTab() {
     if (dupCell) {
       toast.error(`Part Number / SKU "${sku}" is already registered as a Cell Part Number ("${dupCell.cellName}"). Please use a unique SKU.`);
       return;
+    }
+
+    // Validate Move to Company Asset quantity if enabled
+    if (moveToAssetEnabled) {
+      const parsedMoveQty = parseInt(String(moveAssetQty), 10);
+      if (isNaN(parsedMoveQty) || parsedMoveQty <= 0) {
+        toast.error("Quantity to move to Company Assets must be at least 1.");
+        return;
+      }
+      const availableQty = selectedMaterial?.quantity ?? 0;
+      if (availableQty > 0 && parsedMoveQty > availableQty) {
+        toast.error(`Cannot move ${parsedMoveQty} ${unit}; only ${availableQty} ${unit} available in stock.`);
+        return;
+      }
     }
 
     saveMaterialMutation.mutate({
@@ -4263,6 +4366,199 @@ export default function FactorySettingsTab() {
                     className="w-full bg-white border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-blue-600 shadow-xs"
                   />
                 </div>
+
+                {/* 4. Move Quantity to Company Asset (Internal Factory Use) */}
+                <div className="p-4 bg-white border border-[#D8E8FA] rounded-2xl space-y-3.5 shadow-2xs">
+                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+                    <label className="flex items-center gap-2.5 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={moveToAssetEnabled}
+                        onChange={(e) => setMoveToAssetEnabled(e.target.checked)}
+                        className="w-4 h-4 rounded text-[#0878F9] focus:ring-[#0878F9] cursor-pointer"
+                      />
+                      <div>
+                        <span className="text-xs font-bold text-[#0B2148] uppercase tracking-wider flex items-center gap-1.5">
+                          4. Move Quantity to Company Asset (Own Factory Use)
+                        </span>
+                        <p className="text-[11px] text-[#526B91]">
+                          e.g. Purchased 3 Inverters in stock → move 1 unit to Company Assets for internal use (auto-deducts stock).
+                        </p>
+                      </div>
+                    </label>
+                    {selectedMaterial && (
+                      <span className="px-2.5 py-1 rounded-lg bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA] text-[11px] font-mono font-bold shrink-0">
+                        Available Stock: {selectedMaterial.quantity ?? 0} {materialFormUnit}
+                      </span>
+                    )}
+                  </div>
+
+                  {moveToAssetEnabled && (() => {
+                    const availableStock = selectedMaterial?.quantity ?? 0;
+                    const parsedQty = Math.max(0, parseInt(String(moveAssetQty), 10) || 0);
+                    const exceedsStock = availableStock > 0 && parsedQty > availableStock;
+                    const remainingAfterMove = availableStock > 0 ? Math.max(0, availableStock - parsedQty) : 0;
+
+                    return (
+                      <div className="pt-3 border-t border-[#D8E8FA] space-y-3">
+                        {/* Live Stock Transfer Preview Banner */}
+                        <div className="flex flex-wrap items-center justify-between gap-2 px-3.5 py-2.5 rounded-xl bg-[#F4F9FF] border border-[#D8E8FA] text-xs">
+                          <div className="flex flex-wrap items-center gap-2">
+                            {availableStock > 0 ? (
+                              <>
+                                <span className="text-[#526B91]">Material Stock:</span>
+                                <span className="font-mono font-bold text-[#0B2148]">{availableStock} {materialFormUnit}</span>
+                                <span className="text-[#526B91]">→</span>
+                                <span className={`font-mono font-bold ${exceedsStock ? "text-rose-600" : "text-[#0878F9]"}`}>
+                                  {remainingAfterMove} {materialFormUnit} remaining
+                                </span>
+                              </>
+                            ) : (
+                              <span className="text-[#526B91]">
+                                Will register <strong className="text-[#0B2148] font-mono">{parsedQty} {materialFormUnit}</strong> directly into Company Assets (no current stock to deduct).
+                              </span>
+                            )}
+                          </div>
+                          <span className="font-mono font-bold text-[#0878F9] bg-white px-2 py-0.5 rounded-md border border-[#D8E8FA]">
+                            +{parsedQty} {materialFormUnit} → Company Assets ({moveAssetExpenseType})
+                          </span>
+                        </div>
+
+                        <div className="grid grid-cols-1 sm:grid-cols-2 md:grid-cols-4 gap-3">
+                          {/* Quantity to Move */}
+                          <div className="space-y-1">
+                            <label className="text-xs font-semibold text-[#0B2148]">
+                              Qty to Move <span className="text-red-500">*</span>
+                            </label>
+                            <input
+                              type="number"
+                              min={1}
+                              max={availableStock > 0 ? availableStock : undefined}
+                              value={moveAssetQty}
+                              onChange={(e) => setMoveAssetQty(e.target.value)}
+                              className={`w-full bg-[#F8FBFF] border rounded-xl py-2 px-3 text-xs font-mono font-bold text-[#0B2148] focus:outline-none focus:bg-white ${
+                                exceedsStock ? "border-rose-500 focus:border-rose-500" : "border-[#D8E8FA] focus:border-[#0878F9]"
+                              }`}
+                            />
+                            {exceedsStock && (
+                              <p className="text-[10px] font-semibold text-rose-600">
+                                Max available: {availableStock}
+                              </p>
+                            )}
+                          </div>
+
+                          {/* Asset Category */}
+                          <div className="space-y-1">
+                            <label className="text-xs font-semibold text-[#0B2148]">Asset Category</label>
+                            <select
+                              value={moveAssetCategory}
+                              onChange={(e) => setMoveAssetCategory(e.target.value)}
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
+                            >
+                              <option value="MACHINERY">Machinery & Heavy Plant</option>
+                              <option value="TESTING_EQUIPMENT">Testing & Calibration</option>
+                              <option value="TOOLING">Tooling & Fixtures</option>
+                              <option value="IT_HARDWARE">IT & Computing</option>
+                              <option value="FACILITY">Facility & Utilities</option>
+                              <option value="SAFETY_EQUIPMENT">Safety & PPE Assets</option>
+                              <option value="FURNITURE">Furniture & Workstations</option>
+                              <option value="VEHICLE">Vehicles & Transport</option>
+                              <option value="OTHER">Other Asset</option>
+                            </select>
+                          </div>
+
+                          {/* CAPEX / OPEX */}
+                          <div className="space-y-1">
+                            <label className="text-xs font-semibold text-[#0B2148]">Expenditure Type</label>
+                            <div className="grid grid-cols-2 gap-1.5">
+                              {(["CAPEX", "OPEX"] as const).map((et) => (
+                                <button
+                                  key={et}
+                                  type="button"
+                                  onClick={() => setMoveAssetExpenseType(et)}
+                                  className={`py-2 rounded-xl text-xs font-mono font-bold border transition-all cursor-pointer ${
+                                    moveAssetExpenseType === et
+                                      ? "bg-[#EAF5FF] text-[#0878F9] border-[#0878F9]"
+                                      : "bg-[#F8FBFF] text-[#0B2148] border-[#D8E8FA] hover:bg-white"
+                                  }`}
+                                >
+                                  {et}
+                                </button>
+                              ))}
+                            </div>
+                          </div>
+
+                          {/* Department */}
+                          <div className="space-y-1">
+                            <label className="text-xs font-semibold text-[#0B2148]">Department</label>
+                            <select
+                              value={moveAssetDepartment}
+                              onChange={(e) => setMoveAssetDepartment(e.target.value)}
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
+                            >
+                              <option value="Production">Production</option>
+                              <option value="Quality Assurance">Quality Assurance</option>
+                              <option value="Battery Pack Assembly">Battery Pack Assembly</option>
+                              <option value="Cell Sorting & Testing Lab">Cell Sorting & Testing Lab</option>
+                              <option value="Maintenance & Plant Engineering">Maintenance & Plant Engineering</option>
+                              <option value="Warehouse & Logistics">Warehouse & Logistics</option>
+                              <option value="R&D & Engineering">R&D & Engineering</option>
+                              <option value="Administration & HR">Administration & HR</option>
+                            </select>
+                          </div>
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <div className="space-y-1">
+                            <label className="text-xs font-semibold text-[#0B2148]">Physical Location</label>
+                            <input
+                              type="text"
+                              value={moveAssetLocation}
+                              onChange={(e) => setMoveAssetLocation(e.target.value)}
+                              placeholder="e.g. Shop Floor - Line 1 / Testing Bay"
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
+                            />
+                          </div>
+                          <div className="space-y-1">
+                            <label className="text-xs font-semibold text-[#0B2148]">Transfer Notes (Optional)</label>
+                            <input
+                              type="text"
+                              value={moveAssetNotes}
+                              onChange={(e) => setMoveAssetNotes(e.target.value)}
+                              placeholder="e.g. Allocated 1 inverter for factory backup power"
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
+                            />
+                          </div>
+                        </div>
+
+                        {selectedMaterial && (
+                          <div className="flex items-center justify-end pt-1">
+                            <button
+                              type="button"
+                              disabled={moveMaterialToAssetMutation.isPending || parsedQty <= 0 || exceedsStock}
+                              onClick={() =>
+                                moveMaterialToAssetMutation.mutate({
+                                  materialId: selectedMaterial.id,
+                                  quantity: parsedQty,
+                                  category: moveAssetCategory,
+                                  expenseType: moveAssetExpenseType,
+                                  department: moveAssetDepartment,
+                                  location: moveAssetLocation,
+                                  notes: moveAssetNotes,
+                                  deductFromStock: availableStock > 0
+                                })
+                              }
+                              className="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-[#EAF5FF] hover:bg-[#D8E8FA] text-[#0878F9] border border-[#0878F9]/30 text-xs font-bold transition-all cursor-pointer disabled:opacity-50"
+                            >
+                              {moveMaterialToAssetMutation.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                              <span>Move {parsedQty} {materialFormUnit} to Company Asset Now</span>
+                            </button>
+                          </div>
+                        )}
+                      </div>
+                    );
+                  })()}
+                </div>
               </form>
 
               {/* Sticky Action Footer */}
@@ -4291,11 +4587,17 @@ export default function FactorySettingsTab() {
                   <button 
                     type="submit"
                     form="material-sku-form"
-                    disabled={saveMaterialMutation.isPending || !!materialSkuConflict || !materialFormSku.trim() || !materialFormName.trim()}
+                    disabled={saveMaterialMutation.isPending || moveMaterialToAssetMutation.isPending || !!materialSkuConflict || !materialFormSku.trim() || !materialFormName.trim()}
                     className="flex items-center gap-1.5 bg-blue-600 hover:bg-blue-700 disabled:opacity-50 px-5 py-2 rounded-xl text-white font-semibold text-xs shadow-sm transition-all cursor-pointer"
                   >
-                    {saveMaterialMutation.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
-                    {selectedMaterial ? "Save Material Changes" : "Register Material SKU"}
+                    {(saveMaterialMutation.isPending || moveMaterialToAssetMutation.isPending) && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    {selectedMaterial
+                      ? moveToAssetEnabled
+                        ? "Save & Move to Company Asset"
+                        : "Save Material Changes"
+                      : moveToAssetEnabled
+                      ? "Register SKU & Move to Asset"
+                      : "Register Material SKU"}
                   </button>
                 </div>
               </div>

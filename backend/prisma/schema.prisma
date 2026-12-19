@@ -1658,6 +1658,11 @@ enum InvoiceOrderType {
   DEBIT_NOTE
 }
 
+enum InvoicePricingBasis {
+  AS_PER_CUSTOMS
+  AS_PER_PRICE
+}
+
 enum InvoiceOrderStatus {
   DRAFT
   SUBMITTED
@@ -1689,8 +1694,9 @@ model InvoiceOrder {
   vendorId              String
   vendor                Vendor             @relation(fields: [vendorId], references: [id])
   supplierInvoiceNumber String
-  invoiceType           InvoiceOrderType   @default(FINAL_TAX_INVOICE)
-  invoiceDate           DateTime           @default(now())
+  invoiceType           InvoiceOrderType    @default(FINAL_TAX_INVOICE)
+  pricingBasis          InvoicePricingBasis @default(AS_PER_CUSTOMS)
+  invoiceDate           DateTime            @default(now())
   currency              String             @default("INR")
   subtotal              Decimal            @db.Decimal(12, 2)
   discount              Decimal            @default(0) @db.Decimal(12, 2)
@@ -2535,6 +2541,9 @@ model CompanyAsset {
   imageUrls               String[]                @default([]) // Multiple asset photographs gallery (S3 or local uploads)
   category                AssetCategory           @default(OTHER)
   expenseType             AssetExpenseType        @default(CAPEX) // CAPEX (Capital Expenditure) or OPEX (Operating Expenditure)
+  quantity                Int                     @default(1) // Number of units represented by this asset entry
+  sourceMaterialId        String?                 // Optional link to Material SKU when transferred from inventory stock
+  sourceMaterialSku       String?                 // Snapshot of source Material SKU code
   
   // Make & Model details
   manufacturer            String?
@@ -2546,7 +2555,10 @@ model CompanyAsset {
   purchaseCost            Float?                  @default(0)
   vendorId                String?
   vendor                  Vendor?                 @relation(fields: [vendorId], references: [id])
+  modeOfPurchase          String?                 // e.g. BANK_TRANSFER, CASH, CHEQUE, COMPANY_PO, CREDIT_CARD, LEASE_FINANCE, MOBILE_MONEY, OTHER
   invoiceNumber           String?
+  invoiceDocumentUrl      String?                 // Uploaded purchase invoice / receipt URL (PDF, JPG, PNG, WEBP)
+  invoiceDocumentName     String?                 // Original uploaded invoice filename
   
   // Warranty details
   warrantyExpiry          DateTime?

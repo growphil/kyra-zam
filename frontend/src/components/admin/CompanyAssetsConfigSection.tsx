@@ -2,7 +2,7 @@
 
 import { useState, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import api, { getMediaUrl } from "@/lib/api";
+import api, { getMediaUrl, resolveMediaUrl } from "@/lib/api";
 import {
   Wrench,
   Search,
@@ -34,7 +34,8 @@ import {
   Sparkles,
   AlertCircle,
   UploadCloud,
-  Image as ImageIcon
+  Image as ImageIcon,
+  ExternalLink
 } from "lucide-react";
 import { toast } from "sonner";
 import { motion, AnimatePresence } from "framer-motion";
@@ -79,6 +80,9 @@ export interface CompanyAssetItem {
   imageUrls?: string[];
   category: AssetCategory;
   expenseType?: AssetExpenseType;
+  quantity?: number;
+  sourceMaterialId?: string | null;
+  sourceMaterialSku?: string | null;
   manufacturer?: string | null;
   modelNumber?: string | null;
   serialNumber?: string | null;
@@ -86,6 +90,10 @@ export interface CompanyAssetItem {
   purchaseCost?: number | null;
   vendorId?: string | null;
   vendor?: { id: string; name: string; phone?: string; email?: string } | null;
+  modeOfPurchase?: string | null;
+  invoiceNumber?: string | null;
+  invoiceDocumentUrl?: string | null;
+  invoiceDocumentName?: string | null;
   warehouseId?: string | null;
   warehouse?: { id: string; name: string; code?: string } | null;
   location?: string | null;
@@ -154,6 +162,23 @@ const CONDITION_CONFIG: Record<AssetCondition, { label: string; badgeClass: stri
   DAMAGED: { label: "Damaged / Inoperable", badgeClass: "bg-[#F4F9FF] text-[#526B91] border-[#D8E8FA]" }
 };
 
+const MODE_OF_PURCHASE_OPTIONS = [
+  { value: "BANK_TRANSFER", label: "Bank Transfer / Wire" },
+  { value: "COMPANY_PO", label: "Company Purchase Order (PO)" },
+  { value: "CASH", label: "Cash / Petty Cash" },
+  { value: "CHEQUE", label: "Bank Cheque" },
+  { value: "CREDIT_CARD", label: "Corporate Credit / Debit Card" },
+  { value: "MOBILE_MONEY", label: "Mobile Money" },
+  { value: "LEASE_FINANCE", label: "Lease / Equipment Finance" },
+  { value: "INTERNAL_STOCK_TRANSFER", label: "Internal Stock Transfer (Material SKU)" },
+  { value: "OTHER", label: "Other" }
+];
+
+const getModeOfPurchaseLabel = (value?: string | null) => {
+  if (!value) return "Not Specified";
+  return MODE_OF_PURCHASE_OPTIONS.find((opt) => opt.value === value)?.label || value;
+};
+
 const STANDARD_DEPARTMENTS = [
   "Production",
   "Quality Assurance",
@@ -203,6 +228,10 @@ export default function CompanyAssetsConfigSection() {
     purchaseDate: "",
     purchaseCost: "",
     vendorId: "",
+    modeOfPurchase: "BANK_TRANSFER",
+    invoiceNumber: "",
+    invoiceDocumentUrl: "",
+    invoiceDocumentName: "",
     warehouseId: "",
     location: "",
     department: "Production",
@@ -218,7 +247,10 @@ export default function CompanyAssetsConfigSection() {
   const [isDraggingImage, setIsDraggingImage] = useState(false);
   const [activePreviewIdx, setActivePreviewIdx] = useState(0);
   const [detailPreviewIdx, setDetailPreviewIdx] = useState(0);
+  const [isUploadingInvoice, setIsUploadingInvoice] = useState(false);
+  const [isDraggingInvoice, setIsDraggingInvoice] = useState(false);
   const imageInputRef = useRef<HTMLInputElement | null>(null);
+  const invoiceInputRef = useRef<HTMLInputElement | null>(null);
 
   const [assignForm, setAssignForm] = useState({
     assignedToUserId: "",
@@ -400,6 +432,10 @@ export default function CompanyAssetsConfigSection() {
       purchaseDate: new Date().toISOString().split("T")[0],
       purchaseCost: "",
       vendorId: "",
+      modeOfPurchase: "BANK_TRANSFER",
+      invoiceNumber: "",
+      invoiceDocumentUrl: "",
+      invoiceDocumentName: "",
       warehouseId: "",
       location: "Shop Floor - Line 1",
       department: "Production",
@@ -436,6 +472,10 @@ export default function CompanyAssetsConfigSection() {
       purchaseDate: asset.purchaseDate ? asset.purchaseDate.split("T")[0] : "",
       purchaseCost: asset.purchaseCost !== null && asset.purchaseCost !== undefined ? String(asset.purchaseCost) : "",
       vendorId: asset.vendorId || "",
+      modeOfPurchase: asset.modeOfPurchase || "BANK_TRANSFER",
+      invoiceNumber: asset.invoiceNumber || "",
+      invoiceDocumentUrl: asset.invoiceDocumentUrl || "",
+      invoiceDocumentName: asset.invoiceDocumentName || "",
       warehouseId: asset.warehouseId || "",
       location: asset.location || "",
       department: asset.department || "Production",
@@ -551,6 +591,46 @@ export default function CompanyAssetsConfigSection() {
     toast.success("Primary cover image updated");
   };
 
+  const handleAssetInvoiceUpload = async (file: File | null | undefined) => {
+    if (!file) return;
+    const allowedExt = [".pdf", ".jpg", ".jpeg", ".png", ".webp"];
+    const lowerName = file.name.toLowerCase();
+    const hasAllowedExt = allowedExt.some((ext) => lowerName.endsWith(ext));
+    const allowedMimes = ["application/pdf", "image/jpeg", "image/jpg", "image/png", "image/webp"];
+    if (!hasAllowedExt && !allowedMimes.includes(file.type.toLowerCase())) {
+      toast.error("Unsupported format. Allowed invoice formats: PDF, JPG, JPEG, PNG, WEBP.");
+      return;
+    }
+    if (file.size > 15 * 1024 * 1024) {
+      toast.error("Invoice document exceeds the 15MB maximum file size.");
+      return;
+    }
+
+    setIsUploadingInvoice(true);
+    try {
+      const formData = new FormData();
+      formData.append("file", file);
+      const res = await api.post("/admin/factory/assets/upload-invoice", formData, {
+        headers: { "Content-Type": "multipart/form-data" }
+      });
+      if (res.data?.invoiceDocumentUrl) {
+        setAssetForm((prev) => ({
+          ...prev,
+          invoiceDocumentUrl: res.data.invoiceDocumentUrl,
+          invoiceDocumentName: res.data.fileName || file.name
+        }));
+        toast.success(`Invoice "${file.name}" uploaded`);
+      }
+    } catch (err: any) {
+      toast.error(err?.response?.data?.error || err?.message || "Failed to upload invoice document");
+    } finally {
+      setIsUploadingInvoice(false);
+      if (invoiceInputRef.current) {
+        invoiceInputRef.current.value = "";
+      }
+    }
+  };
+
   const handleOpenAssignModal = (asset: CompanyAssetItem) => {
     setSelectedAsset(asset);
     setAssignForm({
@@ -605,6 +685,10 @@ export default function CompanyAssetsConfigSection() {
       purchaseDate: assetForm.purchaseDate ? new Date(assetForm.purchaseDate).toISOString() : null,
       purchaseCost: assetForm.purchaseCost ? parseFloat(assetForm.purchaseCost) : null,
       vendorId: assetForm.vendorId || null,
+      modeOfPurchase: assetForm.modeOfPurchase || null,
+      invoiceNumber: assetForm.invoiceNumber.trim() || null,
+      invoiceDocumentUrl: assetForm.invoiceDocumentUrl?.trim() || null,
+      invoiceDocumentName: assetForm.invoiceDocumentName?.trim() || null,
       warehouseId: assetForm.warehouseId || null,
       location: assetForm.location.trim() || null,
       department: assetForm.department.trim() || null,
@@ -902,12 +986,25 @@ export default function CompanyAssetsConfigSection() {
                               );
                             })()}
                             <div className="min-w-0">
-                              <div className="font-semibold text-[#0B2148] text-xs truncate">
-                                {asset.name}
+                              <div className="flex items-center gap-1.5">
+                                <span className="font-semibold text-[#0B2148] text-xs truncate">
+                                  {asset.name}
+                                </span>
+                                {(asset.quantity ?? 1) > 1 && (
+                                  <span className="px-1.5 py-0.2 rounded bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA] text-[9px] font-mono font-bold shrink-0">
+                                    Qty: {asset.quantity}
+                                  </span>
+                                )}
                               </div>
-                              {(asset.manufacturer || asset.modelNumber) && (
+                              {(asset.manufacturer || asset.modelNumber || asset.sourceMaterialSku) && (
                                 <div className="text-[11px] text-[#526B91] mt-0.5 truncate">
-                                  {[asset.manufacturer, asset.modelNumber].filter(Boolean).join(" • ")}
+                                  {[
+                                    asset.manufacturer,
+                                    asset.modelNumber,
+                                    asset.sourceMaterialSku ? `SKU: ${asset.sourceMaterialSku}` : null
+                                  ]
+                                    .filter(Boolean)
+                                    .join(" • ")}
                                 </div>
                               )}
                             </div>
@@ -1596,6 +1693,167 @@ export default function CompanyAssetsConfigSection() {
 
                         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
                           <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">Mode of Purchase</label>
+                            <select
+                              value={assetForm.modeOfPurchase}
+                              onChange={(e) => setAssetForm({ ...assetForm, modeOfPurchase: e.target.value })}
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white cursor-pointer"
+                            >
+                              <option value="">-- Select Mode of Purchase --</option>
+                              {MODE_OF_PURCHASE_OPTIONS.map((opt) => (
+                                <option key={opt.value} value={opt.value}>
+                                  {opt.label}
+                                </option>
+                              ))}
+                            </select>
+                          </div>
+                          <div>
+                            <label className="block text-xs font-semibold text-[#0B2148] mb-1">Invoice / Bill Number</label>
+                            <input
+                              type="text"
+                              value={assetForm.invoiceNumber}
+                              onChange={(e) => setAssetForm({ ...assetForm, invoiceNumber: e.target.value })}
+                              placeholder="e.g. INV-2026-00412"
+                              className="w-full bg-[#F8FBFF] border border-[#D8E8FA] rounded-xl py-2 px-3 text-xs font-mono text-[#0B2148] focus:outline-none focus:border-[#0878F9] focus:bg-white"
+                            />
+                          </div>
+                        </div>
+
+                        {/* Purchase Invoice Document Upload (PDF, JPG, JPEG, PNG, WEBP) */}
+                        <div>
+                          <div className="flex items-center justify-between mb-1">
+                            <label className="block text-xs font-semibold text-[#0B2148]">
+                              Purchase Invoice / Receipt Document
+                            </label>
+                            <span className="text-[10px] font-semibold text-[#526B91]">PDF, JPG, JPEG, PNG, WEBP (Max 15 MB)</span>
+                          </div>
+                          <input
+                            ref={invoiceInputRef}
+                            type="file"
+                            accept=".pdf,.jpg,.jpeg,.png,.webp,application/pdf,image/jpeg,image/png,image/webp"
+                            onChange={(e) => handleAssetInvoiceUpload(e.target.files?.[0])}
+                            className="hidden"
+                          />
+                          {assetForm.invoiceDocumentUrl ? (
+                            <div className="flex items-center justify-between gap-3 p-2.5 rounded-xl border border-[#D8E8FA] bg-[#F8FBFF]">
+                              <div className="flex items-center gap-2.5 min-w-0">
+                                {(() => {
+                                  const isPdfDoc =
+                                    (assetForm.invoiceDocumentName || assetForm.invoiceDocumentUrl)
+                                      .toLowerCase()
+                                      .endsWith(".pdf");
+                                  return isPdfDoc ? (
+                                    <div className="w-10 h-10 rounded-lg bg-[#EAF5FF] border border-[#D8E8FA] flex items-center justify-center text-[#0878F9] shrink-0">
+                                      <FileText className="w-5 h-5" />
+                                    </div>
+                                  ) : (
+                                    <div className="w-10 h-10 rounded-lg overflow-hidden border border-[#D8E8FA] bg-white shrink-0">
+                                      <img
+                                        src={getMediaUrl(assetForm.invoiceDocumentUrl)}
+                                        alt="Invoice preview"
+                                        className="w-full h-full object-cover"
+                                      />
+                                    </div>
+                                  );
+                                })()}
+                                <div className="min-w-0">
+                                  <p className="text-xs font-bold text-[#0B2148] truncate">
+                                    {assetForm.invoiceDocumentName || "Attached Purchase Invoice"}
+                                  </p>
+                                  <p className="text-[10px] text-[#0878F9] font-semibold">
+                                    Invoice attached • Ready to save
+                                  </p>
+                                </div>
+                              </div>
+                              <div className="flex items-center gap-1.5 shrink-0">
+                                <button
+                                  type="button"
+                                  onClick={async () => {
+                                    try {
+                                      const url = await resolveMediaUrl(assetForm.invoiceDocumentUrl);
+                                      if (url) window.open(url, "_blank", "noopener,noreferrer");
+                                    } catch {
+                                      toast.error("Failed to open invoice document");
+                                    }
+                                  }}
+                                  className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA] text-[11px] font-semibold transition-colors cursor-pointer"
+                                  title="Open Invoice Document"
+                                >
+                                  <ExternalLink className="w-3 h-3" />
+                                  View
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isUploadingInvoice}
+                                  onClick={() => invoiceInputRef.current?.click()}
+                                  className="px-2.5 py-1.5 rounded-lg bg-[#EAF5FF] hover:bg-[#D8E8FA] text-[#0878F9] border border-[#D8E8FA] text-[11px] font-semibold transition-colors cursor-pointer disabled:opacity-50"
+                                >
+                                  Replace
+                                </button>
+                                <button
+                                  type="button"
+                                  disabled={isUploadingInvoice}
+                                  onClick={() =>
+                                    setAssetForm((prev) => ({
+                                      ...prev,
+                                      invoiceDocumentUrl: "",
+                                      invoiceDocumentName: ""
+                                    }))
+                                  }
+                                  className="p-1.5 rounded-lg bg-white hover:bg-rose-50 text-[#526B91] hover:text-rose-600 border border-[#D8E8FA] transition-colors cursor-pointer disabled:opacity-50"
+                                  title="Remove Invoice"
+                                >
+                                  <Trash2 className="w-3.5 h-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                          ) : (
+                            <div
+                              onClick={() => !isUploadingInvoice && invoiceInputRef.current?.click()}
+                              onDragOver={(e) => {
+                                e.preventDefault();
+                                setIsDraggingInvoice(true);
+                              }}
+                              onDragLeave={() => setIsDraggingInvoice(false)}
+                              onDrop={(e) => {
+                                e.preventDefault();
+                                setIsDraggingInvoice(false);
+                                handleAssetInvoiceUpload(e.dataTransfer.files?.[0]);
+                              }}
+                              className={`flex items-center justify-between gap-3 px-3.5 py-2.5 rounded-xl border-2 border-dashed transition-all cursor-pointer ${
+                                isDraggingInvoice
+                                  ? "border-[#0878F9] bg-[#EAF5FF]"
+                                  : isUploadingInvoice
+                                  ? "border-[#D8E8FA] bg-[#F8FBFF] cursor-not-allowed"
+                                  : "border-[#D8E8FA] bg-[#F8FBFF] hover:border-[#0878F9] hover:bg-[#EAF5FF]/40"
+                              }`}
+                            >
+                              <div className="flex items-center gap-2.5">
+                                <div className="w-8 h-8 rounded-lg bg-[#EAF5FF] border border-[#D8E8FA] flex items-center justify-center text-[#0878F9] shrink-0">
+                                  {isUploadingInvoice ? (
+                                    <Loader2 className="w-4 h-4 animate-spin" />
+                                  ) : (
+                                    <FileText className="w-4 h-4" />
+                                  )}
+                                </div>
+                                <div>
+                                  <p className="text-xs font-semibold text-[#0B2148]">
+                                    {isUploadingInvoice ? "Uploading invoice document..." : "Upload Purchase Invoice (PDF, JPG, PNG, WEBP)"}
+                                  </p>
+                                  <p className="text-[10px] text-[#526B91]">
+                                    Drag & drop or click to attach supplier tax invoice or receipt
+                                  </p>
+                                </div>
+                              </div>
+                              <span className="px-2.5 py-1 rounded-lg bg-white border border-[#D8E8FA] text-[#0878F9] text-[11px] font-semibold shrink-0">
+                                Browse
+                              </span>
+                            </div>
+                          )}
+                        </div>
+
+                        <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
+                          <div>
                             <label className="block text-xs font-semibold text-[#0B2148] mb-1">Warranty Expiry Date</label>
                             <input
                               type="date"
@@ -1648,6 +1906,12 @@ export default function CompanyAssetsConfigSection() {
                         </span>
                       </>
                     )}
+                    {assetForm.invoiceDocumentUrl && (
+                      <>
+                        <span>•</span>
+                        <span className="text-[#0878F9] font-semibold">Invoice Attached</span>
+                      </>
+                    )}
                   </div>
                   <div className="flex items-center gap-2.5 ml-auto">
                     <button
@@ -1659,7 +1923,7 @@ export default function CompanyAssetsConfigSection() {
                     </button>
                     <button
                       type="submit"
-                      disabled={saveAssetMutation.isPending || isUploadingImage}
+                      disabled={saveAssetMutation.isPending || isUploadingImage || isUploadingInvoice}
                       className="flex items-center gap-1.5 px-6 py-2.5 bg-[#0878F9] hover:bg-[#0768D6] text-white rounded-xl text-xs font-bold shadow-xs transition-all disabled:opacity-50 cursor-pointer"
                     >
                       {saveAssetMutation.isPending && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
@@ -2159,10 +2423,71 @@ export default function CompanyAssetsConfigSection() {
                         {detailedAsset.purchaseCost ? formatMoneyWithSymbol(detailedAsset.purchaseCost, currencySymbol) : "N/A"}
                       </p>
                     </div>
+                    <div>
+                      <p className="text-[10px] text-[#526B91] uppercase font-bold">Mode of Purchase</p>
+                      <p className="text-xs font-semibold text-[#0B2148] mt-0.5">
+                        {getModeOfPurchaseLabel(detailedAsset.modeOfPurchase)}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-[#526B91] uppercase font-bold">Invoice Number</p>
+                      <p className="text-xs font-mono font-semibold text-[#0B2148] mt-0.5">
+                        {detailedAsset.invoiceNumber || "N/A"}
+                      </p>
+                    </div>
+                    <div>
+                      <p className="text-[10px] text-[#526B91] uppercase font-bold">Quantity</p>
+                      <p className="text-xs font-mono font-bold text-[#0878F9] mt-0.5">
+                        {detailedAsset.quantity ?? 1} Unit{(detailedAsset.quantity ?? 1) > 1 ? "s" : ""}
+                      </p>
+                    </div>
+                    {detailedAsset.sourceMaterialSku && (
+                      <div>
+                        <p className="text-[10px] text-[#526B91] uppercase font-bold">Source Material SKU</p>
+                        <p className="text-xs font-mono font-semibold text-[#0B2148] mt-0.5">
+                          {detailedAsset.sourceMaterialSku}
+                        </p>
+                      </div>
+                    )}
                   </div>
                   </div>
                     );
                   })()}
+
+                  {/* Attached Purchase Invoice Document */}
+                  {detailedAsset.invoiceDocumentUrl && (
+                    <div className="flex items-center justify-between gap-3 p-3.5 bg-white border border-[#D8E8FA] rounded-xl shadow-2xs">
+                      <div className="flex items-center gap-3 min-w-0">
+                        <div className="w-9 h-9 rounded-lg bg-[#EAF5FF] border border-[#D8E8FA] flex items-center justify-center text-[#0878F9] shrink-0">
+                          <FileText className="w-4.5 h-4.5" />
+                        </div>
+                        <div className="min-w-0">
+                          <p className="text-xs font-bold text-[#0B2148] truncate">
+                            Purchase Invoice: {detailedAsset.invoiceDocumentName || "Attached Document"}
+                          </p>
+                          <p className="text-[10px] text-[#526B91]">
+                            {getModeOfPurchaseLabel(detailedAsset.modeOfPurchase)}
+                            {detailedAsset.invoiceNumber ? ` • Ref: ${detailedAsset.invoiceNumber}` : ""}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            const url = await resolveMediaUrl(detailedAsset.invoiceDocumentUrl);
+                            if (url) window.open(url, "_blank", "noopener,noreferrer");
+                          } catch {
+                            toast.error("Failed to open invoice document");
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EAF5FF] hover:bg-[#D8E8FA] text-[#0878F9] border border-[#D8E8FA] text-xs font-semibold transition-colors shrink-0 cursor-pointer"
+                      >
+                        <ExternalLink className="w-3.5 h-3.5" />
+                        View Invoice
+                      </button>
+                    </div>
+                  )}
 
                   {/* Custodian Box */}
                   <div className="flex items-center justify-between p-3.5 bg-white border border-[#D8E8FA] rounded-xl shadow-2xs">

@@ -1,0 +1,4 @@
+-- AlterTable
+ALTER TABLE "CompanyAsset" ADD COLUMN IF NOT EXISTS "quantity" INTEGER NOT NULL DEFAULT 1;
+ALTER TABLE "CompanyAsset" ADD COLUMN IF NOT EXISTS "sourceMaterialId" TEXT;
+ALTER TABLE "CompanyAsset" ADD COLUMN IF NOT EXISTS "sourceMaterialSku" TEXT;

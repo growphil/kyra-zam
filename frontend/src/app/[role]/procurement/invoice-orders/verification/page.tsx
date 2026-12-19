@@ -2,7 +2,7 @@
 
 import { useState, useMemo } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import api, { getMediaUrl } from "@/lib/api";
+import api, { resolveMediaUrl } from "@/lib/api";
 import { toast } from "sonner";
 import {
   ShieldCheck,
@@ -60,6 +60,24 @@ export default function InventoryVerificationQueuePage() {
   const [verificationRemarks, setVerificationRemarks] = useState("");
   const [isCorrectionOpen, setIsCorrectionOpen] = useState(false);
   const [correctionRemarks, setCorrectionRemarks] = useState("");
+  const [openingDocRef, setOpeningDocRef] = useState<string | null>(null);
+
+  const handleOpenDocument = async (fileReference: string) => {
+    if (!fileReference) return;
+    setOpeningDocRef(fileReference);
+    try {
+      const url = await resolveMediaUrl(fileReference);
+      if (url) {
+        window.open(url, "_blank", "noopener,noreferrer");
+      } else {
+        toast.error("Unable to resolve document URL");
+      }
+    } catch {
+      toast.error("Failed to open document");
+    } finally {
+      setOpeningDocRef(null);
+    }
+  };
 
   // 1. Fetch Warehouses for inward storage allocation
   const { data: warehouses } = useQuery({
@@ -383,16 +401,20 @@ export default function InventoryVerificationQueuePage() {
                       </td>
                       <td className="py-3.5 px-4" onClick={(e) => e.stopPropagation()}>
                         {io.documents && io.documents.length > 0 ? (
-                          <a
-                            href={getMediaUrl(io.documents[0].fileReference)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0878F9] hover:underline"
+                          <button
+                            type="button"
+                            disabled={openingDocRef === io.documents[0].fileReference}
+                            onClick={() => handleOpenDocument(io.documents[0].fileReference)}
+                            className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#0878F9] hover:underline cursor-pointer disabled:opacity-50"
                           >
-                            <FileText className="w-3.5 h-3.5 text-[#0878F9]" />
+                            {openingDocRef === io.documents[0].fileReference ? (
+                              <Loader2 className="w-3.5 h-3.5 animate-spin text-[#0878F9]" />
+                            ) : (
+                              <FileText className="w-3.5 h-3.5 text-[#0878F9]" />
+                            )}
                             <span className="truncate max-w-[130px]">{io.documents[0].fileName}</span>
                             <ExternalLink className="w-2.5 h-2.5 text-[#526B91]" />
-                          </a>
+                          </button>
                         ) : (
                           <span className="text-[10px] text-slate-400 italic">No file</span>
                         )}
@@ -425,7 +447,7 @@ export default function InventoryVerificationQueuePage() {
                           return (
                             <span className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-lg bg-slate-100 text-slate-600 border border-slate-200">
                               <Clock className="w-3 h-3 text-slate-400" />
-                              <span>Awaiting Count</span>
+                              <span>Waiting</span>
                             </span>
                           );
                         })()}
@@ -439,7 +461,7 @@ export default function InventoryVerificationQueuePage() {
                           }`}
                         >
                           <Clock className="w-2.5 h-2.5" />
-                          {io.status === "CORRECTION_REQUIRED" ? "CORRECTION REQ" : "PENDING INWARD"}
+                          {io.status === "CORRECTION_REQUIRED" ? "Correction Req" : "Pending"}
                         </span>
                       </td>
                       <td className="py-3.5 px-4 text-xs text-[#526B91]">
@@ -451,7 +473,7 @@ export default function InventoryVerificationQueuePage() {
                           className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-[#0878F9] hover:bg-[#0766D0] text-white rounded-xl text-xs font-bold shadow-2xs transition-all cursor-pointer"
                         >
                           <ShieldCheck className="w-3.5 h-3.5" />
-                          <span>Check & Verify Qty</span>
+                          <span>Verify</span>
                         </button>
                       </td>
                     </tr>
@@ -464,24 +486,24 @@ export default function InventoryVerificationQueuePage() {
       </div>
 
       {/* ═══════════════════════════════════════════════════════════════════════ */}
-      {/* ── PHYSICAL INWARD VERIFICATION WORKBENCH MODAL ────────────────────── */}
+      {/* ── PHYSICAL INWARD VERIFICATION WORKBENCH — FULL SINGLE-VIEW POPUP ─── */}
       {/* ═══════════════════════════════════════════════════════════════════════ */}
       {selectedIO && (
-        <div className="fixed inset-0 z-50 bg-slate-900/60 backdrop-blur-xs flex items-center justify-center p-3 sm:p-5 overflow-y-auto">
-          <div className="bg-white w-full max-w-5xl rounded-3xl shadow-2xl border border-[#D8E8FA] flex flex-col max-h-[92vh] overflow-hidden animate-in fade-in zoom-in-95 duration-150">
-            {/* Modal Header */}
-            <div className="p-5 border-b border-[#D8E8FA] bg-gradient-to-r from-[#F8FAFC] to-[#F4F9FF] flex items-center justify-between gap-4">
+        <div className="fixed inset-0 z-50 bg-[#061B3A]/60 backdrop-blur-xs flex items-center justify-center p-2 sm:p-4 overflow-y-auto">
+          <div className="bg-white w-[96vw] max-w-[1600px] h-[94vh] rounded-2xl shadow-2xl border border-[#D8E8FA] flex flex-col overflow-hidden animate-in fade-in zoom-in-95 duration-150">
+            {/* Modal Sticky Header */}
+            <div className="px-6 py-4 border-b border-[#D8E8FA] bg-white flex items-center justify-between gap-4 shrink-0">
               <div className="flex items-center gap-3">
-                <div className="p-2.5 rounded-2xl bg-[#0878F9]/10 border border-[#0878F9]/20 text-[#0878F9]">
-                  <ShieldCheck className="w-6 h-6" />
+                <div className="p-2.5 rounded-xl bg-[#EAF5FF] border border-[#D8E8FA] text-[#0878F9]">
+                  <ShieldCheck className="w-5 h-5" />
                 </div>
                 <div>
-                  <div className="flex items-center gap-2">
-                    <h2 className="text-base font-bold text-[#0B2148]">
+                  <div className="flex items-center gap-2 flex-wrap">
+                    <h2 className="text-base sm:text-lg font-bold text-[#0B2148]">
                       Verify Physical Inward — {selectedIO.supplierInvoiceNumber || selectedIO.ioNumber}
                     </h2>
-                    <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-amber-50 text-amber-700 border border-amber-200">
-                      {selectedIO.status}
+                    <span className="px-2.5 py-0.5 rounded-full text-[10px] font-bold bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA]">
+                      {selectedIO.status === "PENDING_INVENTORY" ? "Pending" : selectedIO.status}
                     </span>
                   </div>
                   <p className="text-xs text-[#526B91] mt-0.5">
@@ -493,62 +515,27 @@ export default function InventoryVerificationQueuePage() {
               </div>
               <button
                 onClick={() => setSelectedIO(null)}
-                className="p-2 hover:bg-slate-200/60 text-slate-500 rounded-xl transition-colors cursor-pointer"
+                className="p-2 bg-[#F4F9FF] hover:bg-[#EAF5FF] text-[#526B91] hover:text-[#0878F9] border border-[#D8E8FA] rounded-xl transition-colors cursor-pointer"
               >
                 <X className="w-5 h-5" />
               </button>
             </div>
 
-            {/* Modal Scrollable Body */}
-            <div className="p-6 overflow-y-auto space-y-5 flex-1 text-xs">
-              {/* 1. Admin Uploaded Supplier Tax Invoice & Proofs */}
-              <div className="p-4 rounded-2xl bg-[#F8FAFC] border border-[#D8E8FA] space-y-3">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="font-bold text-[#0B2148] flex items-center gap-2">
-                    <FileText className="w-4 h-4 text-[#0878F9]" />
-                    <span>Admin Uploaded Supplier Invoice Document</span>
+            {/* Modal Full-Width Single-View Body */}
+            <div className="p-5 overflow-y-auto flex-1 bg-[#F4F9FF]/40 text-xs">
+              <div className="space-y-4">
+                {/* Blind Physical Receiving Notice */}
+                  <div className="p-3.5 rounded-xl bg-[#EAF5FF]/70 border border-[#D8E8FA] text-[#0B2148] flex items-start gap-2.5">
+                    <Info className="w-4 h-4 text-[#0878F9] shrink-0 mt-0.5" />
+                    <div className="text-[11px] leading-relaxed">
+                      <strong>Blind Physical Receiving Mode:</strong> Commercial values and prices are hidden.
+                      Inspect the physically delivered packages and enter the gate count for each product line.
+                      <strong> If the entered physical quantity does not match the invoice quantity, inward verification is blocked.</strong>
+                    </div>
                   </div>
-                  <span className="text-[11px] text-[#526B91]">
-                    Registered on: <strong>{new Date(selectedIO.invoiceDate).toLocaleDateString()}</strong> by{" "}
-                    <strong>{selectedIO.createdBy?.name || "Admin"}</strong>
-                  </span>
-                </div>
 
-                {selectedIO.documents && selectedIO.documents.length > 0 ? (
-                  <div className="flex flex-wrap gap-2.5 pt-1">
-                    {selectedIO.documents.map((doc: any, dIdx: number) => (
-                      <a
-                        key={doc.id || dIdx}
-                        href={getMediaUrl(doc.fileReference)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-2 px-3 py-2 bg-white border border-[#D8E8FA] hover:border-[#0878F9] text-[#0878F9] hover:bg-[#F4F9FF] rounded-xl font-semibold shadow-2xs transition-all group"
-                      >
-                        <Paperclip className="w-3.5 h-3.5 text-[#526B91] group-hover:text-[#0878F9]" />
-                        <span className="truncate max-w-[220px]">{doc.fileName}</span>
-                        <ExternalLink className="w-3 h-3 text-[#526B91]" />
-                      </a>
-                    ))}
-                  </div>
-                ) : (
-                  <div className="text-[11px] text-slate-400 italic bg-white p-2.5 rounded-xl border border-dashed border-slate-200">
-                    No supplier invoice files were attached by Admin for this invoice order.
-                  </div>
-                )}
-              </div>
-
-              {/* 2. Blind Physical Receiving Notice */}
-              <div className="p-3.5 rounded-xl bg-blue-50/70 border border-blue-200 text-blue-900 flex items-start gap-2.5">
-                <Info className="w-4 h-4 text-[#0878F9] shrink-0 mt-0.5" />
-                <div className="text-[11px] leading-relaxed">
-                  <strong>Blind Physical Receiving Mode:</strong> Commercial values and prices are hidden. 
-                  Inspect the physically delivered packages and enter the gate count for each product line. 
-                  <strong> If the entered physical quantity does not match the Admin invoice quantity, inward verification is blocked.</strong>
-                </div>
-              </div>
-
-              {/* 3. Products Verification Table */}
-              <div className="space-y-2">
+                  {/* Products Verification Table */}
+                  <div className="bg-white p-4 rounded-2xl border border-[#D8E8FA] shadow-2xs space-y-3">
                 <div className="flex items-center justify-between">
                   <h3 className="font-bold text-sm text-[#0B2148] flex items-center gap-2">
                     <Package className="w-4 h-4 text-[#0878F9]" />
@@ -570,7 +557,6 @@ export default function InventoryVerificationQueuePage() {
                         <th className="py-3 px-3">Part # & UIN</th>
                         <th className="py-3 px-3.5 min-w-[170px]">Enter Physical Count *</th>
                         <th className="py-3 px-3 text-center">Match Status</th>
-                        <th className="py-3 px-3 min-w-[160px]">Target Warehouse</th>
                         <th className="py-3 px-2 text-center">QC Details</th>
                       </tr>
                     </thead>
@@ -673,37 +659,8 @@ export default function InventoryVerificationQueuePage() {
                               ) : (
                                 <span className="inline-flex items-center gap-1 px-2.5 py-1 text-[11px] font-medium rounded-xl bg-slate-100 text-slate-600 border border-slate-200">
                                   <Clock className="w-3 h-3 text-slate-400 shrink-0" />
-                                  <span>Awaiting Count</span>
+                                  <span>Waiting</span>
                                 </span>
-                              )}
-                            </td>
-
-                            {/* Storage Warehouse & Bin */}
-                            <td className="py-3.5 px-3">
-                              <select
-                                value={inputState.warehouseId}
-                                onChange={(e) => handleFieldChange(line.id, "warehouseId", e.target.value)}
-                                className="w-full py-1.5 px-2 bg-[#F8FAFC] border border-[#D8E8FA] rounded-xl text-xs font-medium text-[#0B2148] focus:outline-none focus:border-[#0878F9]"
-                              >
-                                {(warehouses || []).map((w: any) => (
-                                  <option key={w.id} value={w.id}>
-                                    {w.name}
-                                  </option>
-                                ))}
-                              </select>
-                              {locations.length > 0 && (
-                                <select
-                                  value={inputState.warehouseLocationId}
-                                  onChange={(e) => handleFieldChange(line.id, "warehouseLocationId", e.target.value)}
-                                  className="w-full mt-1 py-1 px-2 bg-[#F8FAFC] border border-[#D8E8FA] rounded-lg text-[10px] text-[#526B91]"
-                                >
-                                  <option value="">Default Location</option>
-                                  {locations.map((loc: any) => (
-                                    <option key={loc.id} value={loc.id}>
-                                      {loc.name || loc.code}
-                                    </option>
-                                  ))}
-                                </select>
                               )}
                             </td>
 
@@ -806,91 +763,48 @@ export default function InventoryVerificationQueuePage() {
                     </div>
                   );
                 })()}
-              </div>
+                </div>
 
-              {/* 4. Match Validation Status Banner */}
-              <div>
-                {matchStats.allMatched ? (
-                  <div className="p-4 rounded-2xl bg-emerald-50 border border-emerald-300 text-emerald-950 flex items-start gap-3 shadow-2xs">
-                    <CheckCircle2 className="w-5 h-5 text-emerald-600 shrink-0 mt-0.5" />
-                    <div>
-                      <h4 className="font-bold text-xs text-emerald-900">
-                        All Products Matched!
-                      </h4>
-                      <p className="text-[11px] text-emerald-700 mt-0.5">
-                        Physical gate counts match the invoice on all products. You can now complete the inward verification.
-                      </p>
+                {/* Request Correction Section */}
+                {isCorrectionOpen && (
+                  <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 space-y-2 animate-in fade-in duration-100">
+                    <div className="flex items-center justify-between">
+                      <span className="font-bold text-xs text-amber-900 flex items-center gap-1.5">
+                        <AlertCircle className="w-4 h-4 text-amber-600" />
+                        <span>Request Correction from Admin</span>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => setIsCorrectionOpen(false)}
+                        className="text-xs text-amber-700 hover:text-amber-900 font-bold cursor-pointer"
+                      >
+                        ✕ Cancel
+                      </button>
                     </div>
-                  </div>
-                ) : (
-                  <div className="p-4 rounded-2xl bg-rose-50 border border-rose-300 text-rose-950 flex items-start gap-3 shadow-2xs">
-                    <AlertTriangle className="w-5 h-5 text-rose-600 shrink-0 mt-0.5" />
-                    <div>
-                      <h4 className="font-bold text-xs text-rose-900">
-                        Count Not Matched — Inward Verification Blocked
-                      </h4>
-                      <p className="text-[11px] text-rose-700 mt-0.5">
-                        The entered physical gate count does not match the invoice. All product counts must match to verify inward. 
-                        If the supplier delivered different quantities, recount or click "Request Correction from Admin" below.
-                      </p>
+                    <p className="text-[11px] text-amber-800">
+                      If the physical goods delivered do not match the Admin's invoice (e.g. shortage from vendor, damaged cartons, wrong part numbers), enter the explanation below. The invoice will be returned to Admin for adjustment.
+                    </p>
+                    <textarea
+                      rows={3}
+                      value={correctionRemarks}
+                      onChange={(e) => setCorrectionRemarks(e.target.value)}
+                      placeholder="Describe discrepancy (e.g. 'Vendor delivered 40 units of BMS-001 instead of 50 invoiced')..."
+                      className="w-full p-2.5 text-xs bg-white border border-amber-300 rounded-xl text-amber-950 focus:outline-none focus:ring-2 focus:ring-amber-500/20"
+                    />
+                    <div className="flex justify-end pt-1">
+                      <button
+                        type="button"
+                        disabled={requestCorrectionMutation.isPending || !correctionRemarks.trim()}
+                        onClick={() => requestCorrectionMutation.mutate()}
+                        className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs rounded-xl shadow-xs transition-all disabled:opacity-50 cursor-pointer flex items-center gap-1.5"
+                      >
+                        {requestCorrectionMutation.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
+                        <span>Send Correction Request to Admin</span>
+                      </button>
                     </div>
                   </div>
                 )}
               </div>
-
-              {/* General Inward Inspection Notes */}
-              <div>
-                <label className="text-[11px] font-bold text-[#526B91] block mb-1">
-                  General Inward Receiving Remarks (Optional)
-                </label>
-                <textarea
-                  rows={2}
-                  value={verificationRemarks}
-                  onChange={(e) => setVerificationRemarks(e.target.value)}
-                  placeholder="Notes on packaging, delivery driver, physical tags, or container seals..."
-                  className="w-full p-2.5 text-xs bg-[#F8FAFC] border border-[#D8E8FA] rounded-xl text-[#0B2148] focus:outline-none focus:border-[#0878F9]"
-                />
-              </div>
-
-              {/* Request Correction Section */}
-              {isCorrectionOpen && (
-                <div className="p-4 rounded-2xl bg-amber-50 border border-amber-300 space-y-2 animate-in fade-in duration-100">
-                  <div className="flex items-center justify-between">
-                    <span className="font-bold text-xs text-amber-900 flex items-center gap-1.5">
-                      <AlertCircle className="w-4 h-4 text-amber-600" />
-                      <span>Request Correction from Admin</span>
-                    </span>
-                    <button
-                      type="button"
-                      onClick={() => setIsCorrectionOpen(false)}
-                      className="text-xs text-amber-700 hover:text-amber-900 font-bold cursor-pointer"
-                    >
-                      ✕ Cancel
-                    </button>
-                  </div>
-                  <p className="text-[11px] text-amber-800">
-                    If the physical goods delivered do not match the Admin's invoice (e.g. shortage from vendor, damaged cartons, wrong part numbers), enter the explanation below. The invoice will be returned to Admin for adjustment.
-                  </p>
-                  <textarea
-                    rows={3}
-                    value={correctionRemarks}
-                    onChange={(e) => setCorrectionRemarks(e.target.value)}
-                    placeholder="Describe discrepancy (e.g. 'Vendor delivered 40 units of BMS-001 instead of 50 invoiced')..."
-                    className="w-full p-2.5 text-xs bg-white border border-amber-300 rounded-xl text-amber-950 focus:outline-none focus:ring-2 focus:ring-amber-500/20"
-                  />
-                  <div className="flex justify-end pt-1">
-                    <button
-                      type="button"
-                      disabled={requestCorrectionMutation.isPending || !correctionRemarks.trim()}
-                      onClick={() => requestCorrectionMutation.mutate()}
-                      className="px-4 py-2 bg-amber-600 hover:bg-amber-700 text-white font-bold text-xs rounded-xl shadow-xs transition-all disabled:opacity-50 cursor-pointer flex items-center gap-1.5"
-                    >
-                      {requestCorrectionMutation.isPending ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : null}
-                      <span>Send Correction Request to Admin</span>
-                    </button>
-                  </div>
-                </div>
-              )}
             </div>
 
             {/* Modal Sticky Footer */}
