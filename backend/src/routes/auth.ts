@@ -13,6 +13,26 @@ function getRefreshExpiryDate(): Date {
   return expiresAt;
 }
 
+/**
+ * Derive a deterministic signed 64-bit PostgreSQL advisory lock key scoped to a user's auth operations.
+ * Serializes concurrent refresh, replay-revocation, and logout transactions per user across replicas
+ * without blocking unrelated users. Automatically released on commit or rollback.
+ */
+function deriveUserAuthLockKey(userId: string): bigint {
+  const digest = crypto
+    .createHash("sha256")
+    .update(`kyrazam:auth-token-lock:${userId}`)
+    .digest();
+  return digest.readBigInt64BE(0);
+}
+
+async function acquireUserAuthLock(tx: any, userId: string): Promise<void> {
+  if (typeof tx.$executeRaw === "function") {
+    const lockKey = deriveUserAuthLockKey(userId);
+    await tx.$executeRaw`SELECT pg_advisory_xact_lock(${lockKey})`;
+  }
+}
+
 export async function authRoutes(fastify: FastifyInstance) {
   // POST /auth/login
   fastify.post("/login", async (request, reply) => {
@@ -97,35 +117,66 @@ export async function authRoutes(fastify: FastifyInstance) {
     }
 
     if (matchedActiveToken) {
-      const user = await prisma.user.findUnique({
-        where: { id: userId },
-        select: { id: true, name: true, email: true, roles: true, isActive: true }
-      }) as any;
-
-      if (!user || !user.isActive) {
-        return reply.status(401).send({ error: "User is no longer active" });
-      }
-
-      // Single-use token rotation: Revoke the used refresh token immediately
-      await prisma.refreshToken.update({
-        where: { id: matchedActiveToken.id },
-        data: { revokedAt: new Date() }
-      });
-
-      // Issue new cryptographically random refresh token
+      // Pre-generate replacement credentials outside the DB lock to minimize lock hold time
       const newRawToken = crypto.randomBytes(40).toString("hex");
       const newTokenHash = await bcrypt.hash(newRawToken, 10);
       const expiresAt = getRefreshExpiryDate();
+      const now = new Date();
 
-      await prisma.refreshToken.create({
-        data: {
-          tokenHash: newTokenHash,
-          userId: user.id,
-          expiresAt
-        } as any
+      // Atomic, per-user serialized rotation:
+      // 1. Acquire transaction-scoped advisory lock for this userId
+      // 2. Verify user is still active inside the transaction
+      // 3. Conditionally consume the token (id, userId, revokedAt null, unexpired)
+      // 4. Require consumed.count === 1 (else another concurrent request consumed/revoked it)
+      // 5. Create replacement token in the SAME transaction (rollback restores consumed token on failure)
+      const rotationResult = await prisma.$transaction(async (tx) => {
+        await acquireUserAuthLock(tx, userId);
+
+        const user = await tx.user.findUnique({
+          where: { id: userId },
+          select: { id: true, name: true, email: true, roles: true, isActive: true }
+        }) as any;
+
+        if (!user || !user.isActive) {
+          return { status: "INACTIVE_USER" as const };
+        }
+
+        const consumed = await tx.refreshToken.updateMany({
+          where: {
+            id: matchedActiveToken.id,
+            userId,
+            revokedAt: null,
+            expiresAt: { gt: now }
+          },
+          data: { revokedAt: now }
+        });
+
+        if (consumed.count !== 1) {
+          return { status: "ALREADY_CONSUMED" as const };
+        }
+
+        await tx.refreshToken.create({
+          data: {
+            tokenHash: newTokenHash,
+            userId: user.id,
+            expiresAt
+          } as any
+        });
+
+        return { status: "ROTATED" as const, user };
       });
 
-      // Issue new access token with configured expiry
+      if (rotationResult.status === "INACTIVE_USER") {
+        return reply.status(401).send({ error: "User is no longer active" });
+      }
+
+      if (rotationResult.status === "ALREADY_CONSUMED") {
+        return reply.status(401).send({ error: "Invalid or expired refresh token" });
+      }
+
+      const { user } = rotationResult;
+
+      // Issue new access token with configured expiry (unchanged claims and structure)
       const jwtExpiry = process.env.JWT_EXPIRY || "60m";
       const newAccessToken = fastify.jwt.sign(
         { id: user.id, email: user.email, roles: user.roles } as any,
@@ -159,10 +210,14 @@ export async function authRoutes(fastify: FastifyInstance) {
     }
 
     if (matchedRevokedToken) {
-      // Replay attack / token reuse detected: Revoke all active sessions for this user
-      await prisma.refreshToken.updateMany({
-        where: { userId, revokedAt: null },
-        data: { revokedAt: new Date() }
+      // Replay attack / token reuse detected: revoke all active sessions under the same per-user lock
+      // so replay revocation cannot race with a concurrent replacement-token creation.
+      await prisma.$transaction(async (tx) => {
+        await acquireUserAuthLock(tx, userId);
+        await tx.refreshToken.updateMany({
+          where: { userId, revokedAt: null },
+          data: { revokedAt: new Date() }
+        });
       });
 
       console.warn(`SECURITY ALERT: Refresh token reuse detected for userId=${userId}. All sessions revoked.`);
@@ -194,14 +249,23 @@ export async function authRoutes(fastify: FastifyInstance) {
       where: { userId, revokedAt: null }
     });
 
+    let matchedTokenId: string | null = null;
     for (const t of tokens) {
       if (await bcrypt.compare(rawToken, t.tokenHash)) {
-        await prisma.refreshToken.update({
-          where: { id: t.id },
-          data: { revokedAt: new Date() }
-        });
+        matchedTokenId = t.id;
         break;
       }
+    }
+
+    if (matchedTokenId) {
+      // Serialize logout with refresh/replay transactions for this user and revoke conditionally
+      await prisma.$transaction(async (tx) => {
+        await acquireUserAuthLock(tx, userId);
+        await tx.refreshToken.updateMany({
+          where: { id: matchedTokenId, userId, revokedAt: null },
+          data: { revokedAt: new Date() }
+        });
+      });
     }
 
     return { success: true };
