@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import api, { getApiBaseUrl } from "@/lib/api";
+import api, { openProtectedMedia } from "@/lib/api";
 import {
   Receipt,
   ArrowLeft,
@@ -306,10 +306,7 @@ export default function ExpenseDetailPage() {
           <div className="pt-2">
             <span className="text-xs font-semibold text-slate-500">Attached Receipts & Invoices ({expense.attachments?.length || 0}):</span>
             <div className="space-y-2 mt-2">
-              {expense.attachments?.map((att: any) => {
-                const apiBase = getApiBaseUrl();
-                const fileUrl = att.fileUrl.startsWith("http") ? att.fileUrl : `${apiBase}${att.fileUrl}`;
-                return (
+              {expense.attachments?.map((att: any) => (
                   <div key={att.id} className="flex items-center justify-between p-2.5 rounded-xl bg-slate-50 border border-slate-200">
                     <div className="flex items-center gap-2 truncate">
                       <FileText className="w-4 h-4 text-blue-600 shrink-0" />
@@ -318,18 +315,22 @@ export default function ExpenseDetailPage() {
                         <p className="text-[10px] text-slate-400">{(att.fileSize / 1024).toFixed(1)} KB • {att.documentType}</p>
                       </div>
                     </div>
-                    <a
-                      href={fileUrl}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-blue-600 hover:bg-blue-50 text-xs font-semibold flex items-center gap-1 shrink-0"
+                    <button
+                      type="button"
+                      onClick={async () => {
+                        try {
+                          await openProtectedMedia(att.fileUrl, att.fileName);
+                        } catch {
+                          toast.error("Unable to open document. Please verify your access permissions.");
+                        }
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-white border border-slate-200 text-blue-600 hover:bg-blue-50 text-xs font-semibold flex items-center gap-1 shrink-0 cursor-pointer"
                     >
                       <span>Open</span>
                       <ExternalLink className="w-3 h-3" />
-                    </a>
+                    </button>
                   </div>
-                );
-              })}
+              ))}
               {(!expense.attachments || expense.attachments.length === 0) && (
                 <p className="text-xs text-slate-400 italic">No supporting document proof was attached.</p>
               )}

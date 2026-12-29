@@ -43,12 +43,15 @@ RUN apk add --no-cache openssl libc6-compat dumb-init curl
 ENV NODE_ENV=production
 ENV PORT=8000
 
-# Copy node_modules with generated Prisma client
-COPY --from=builder /app/node_modules ./node_modules
-COPY --from=builder /app/dist ./dist
-COPY --from=builder /app/package*.json ./
-COPY --from=builder /app/prisma ./prisma
-COPY public ./public
+# Copy node_modules with generated Prisma client (owned by non-root UID/GID 1000:1000)
+COPY --chown=1000:1000 --from=builder /app/node_modules ./node_modules
+COPY --chown=1000:1000 --from=builder /app/dist ./dist
+COPY --chown=1000:1000 --from=builder /app/package*.json ./
+COPY --chown=1000:1000 --from=builder /app/prisma ./prisma
+COPY --chown=1000:1000 public ./public
+
+# Run as non-root UID/GID 1000:1000 (matches built-in `node` user and UAT host mount ownership)
+USER 1000:1000
 
 # Health check using curl
 HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \

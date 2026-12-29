@@ -2,7 +2,8 @@
 
 import { useState, useRef } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import api, { getMediaUrl, resolveMediaUrl } from "@/lib/api";
+import api, { getMediaUrl, openProtectedMedia } from "@/lib/api";
+import { SecureMediaImage } from "@/components/media/SecureMediaImage";
 import {
   Wrench,
   Search,
@@ -1748,8 +1749,8 @@ export default function CompanyAssetsConfigSection() {
                                     </div>
                                   ) : (
                                     <div className="w-10 h-10 rounded-lg overflow-hidden border border-[#D8E8FA] bg-white shrink-0">
-                                      <img
-                                        src={getMediaUrl(assetForm.invoiceDocumentUrl)}
+                                      <SecureMediaImage
+                                        src={assetForm.invoiceDocumentUrl}
                                         alt="Invoice preview"
                                         className="w-full h-full object-cover"
                                       />
@@ -1770,10 +1771,12 @@ export default function CompanyAssetsConfigSection() {
                                   type="button"
                                   onClick={async () => {
                                     try {
-                                      const url = await resolveMediaUrl(assetForm.invoiceDocumentUrl);
-                                      if (url) window.open(url, "_blank", "noopener,noreferrer");
+                                      await openProtectedMedia(
+                                        assetForm.invoiceDocumentUrl,
+                                        assetForm.invoiceDocumentName || "asset-invoice"
+                                      );
                                     } catch {
-                                      toast.error("Failed to open invoice document");
+                                      toast.error("Failed to open invoice document. Please verify your access permissions.");
                                     }
                                   }}
                                   className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA] text-[11px] font-semibold transition-colors cursor-pointer"
@@ -2475,10 +2478,12 @@ export default function CompanyAssetsConfigSection() {
                         type="button"
                         onClick={async () => {
                           try {
-                            const url = await resolveMediaUrl(detailedAsset.invoiceDocumentUrl);
-                            if (url) window.open(url, "_blank", "noopener,noreferrer");
+                            await openProtectedMedia(
+                              detailedAsset.invoiceDocumentUrl,
+                              detailedAsset.invoiceDocumentName || "asset-invoice"
+                            );
                           } catch {
-                            toast.error("Failed to open invoice document");
+                            toast.error("Failed to open invoice document. Please verify your access permissions.");
                           }
                         }}
                         className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#EAF5FF] hover:bg-[#D8E8FA] text-[#0878F9] border border-[#D8E8FA] text-xs font-semibold transition-colors shrink-0 cursor-pointer"

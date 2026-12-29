@@ -53,6 +53,7 @@ export class StorageService {
     const clean = (val?: string) => val?.replace(/["']/g, "").trim();
     const rawKey = clean(process.env.AWS_ACCESS_KEY_ID);
     const rawSecret = clean(process.env.AWS_SECRET_ACCESS_KEY);
+    const rawSessionToken = clean(process.env.AWS_SESSION_TOKEN);
     const isPlaceholder = (val?: string) =>
       !val ||
       val === "your-key" ||
@@ -65,6 +66,7 @@ export class StorageService {
       config.credentials = {
         accessKeyId: rawKey,
         secretAccessKey: rawSecret,
+        ...(rawSessionToken ? { sessionToken: rawSessionToken } : {}),
       };
     } else if (process.env.NODE_ENV === "test") {
       // In automated test mocks only

@@ -4,7 +4,7 @@ import { useState, useRef } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { useSession } from "next-auth/react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import api, { resolveMediaUrl } from "@/lib/api";
+import api, { openProtectedMedia } from "@/lib/api";
 import { toast } from "sonner";
 import {
   FileCheck2,
@@ -614,10 +614,9 @@ export default function SuperAdminInvoiceVerifyPage() {
                               type="button"
                               onClick={async () => {
                                 try {
-                                  const url = await resolveMediaUrl(doc.fileReference);
-                                  if (url) window.open(url, "_blank", "noopener,noreferrer");
+                                  await openProtectedMedia(doc.fileReference, doc.fileName);
                                 } catch {
-                                  toast.error("Failed to open document");
+                                  toast.error("Failed to open document. Please verify your access permissions.");
                                 }
                               }}
                               className="inline-flex items-center gap-1 px-2.5 py-1.5 rounded-lg bg-white hover:bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA] text-[11px] font-semibold shrink-0 cursor-pointer"

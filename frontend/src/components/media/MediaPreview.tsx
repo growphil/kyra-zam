@@ -41,11 +41,17 @@ export const MediaPreview: React.FC<MediaPreviewProps> = ({
     setIsLoading(true);
     setHasError(false);
 
+    let createdBlobUrl: string | null = null;
     resolveMediaUrl(effectiveSource)
       .then((res) => {
         if (isMounted) {
+          if (res.startsWith("blob:")) {
+            createdBlobUrl = res;
+          }
           setResolvedUrl(res);
           setIsLoading(false);
+        } else if (res.startsWith("blob:")) {
+          window.URL.revokeObjectURL(res);
         }
       })
       .catch(() => {
@@ -57,6 +63,9 @@ export const MediaPreview: React.FC<MediaPreviewProps> = ({
 
     return () => {
       isMounted = false;
+      if (createdBlobUrl) {
+        window.URL.revokeObjectURL(createdBlobUrl);
+      }
     };
   }, [effectiveSource]);
 

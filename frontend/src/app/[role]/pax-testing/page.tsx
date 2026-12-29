@@ -2,7 +2,7 @@
 
 import { useState, useMemo, useRef, useEffect } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import api, { getMediaUrl } from "@/lib/api";
+import api, { openProtectedMedia } from "@/lib/api";
 import { 
   FlaskConical, 
   Search, 
@@ -46,8 +46,13 @@ export default function PaxTestingPage() {
   const fileInputRef = useRef<HTMLInputElement>(null);
   const queryClient = useQueryClient();
 
-  const getReportUrl = (url?: string | null) => {
-    return getMediaUrl(url) || "#";
+  const handleOpenReport = async (url?: string | null) => {
+    if (!url) return;
+    try {
+      await openProtectedMedia(url);
+    } catch {
+      toast.error("Failed to open test report. Please verify your access permissions.");
+    }
   };
 
   // --- DATA FETCHING ---
@@ -379,16 +384,17 @@ export default function PaxTestingPage() {
                                   <FileCheck className="w-3.5 h-3.5 text-emerald-600" />
                                   <span>Stored Report</span>
                                 </span>
-                                <a
-                                  href={getReportUrl(pax.testReportUrl)}
-                                  target="_blank"
-                                  rel="noopener noreferrer"
-                                  onClick={(e) => e.stopPropagation()}
-                                  className="text-[10px] font-bold text-[#0878F9] hover:underline flex items-center gap-1 bg-[#EAF5FF] px-2 py-0.5 rounded-md border border-[#D8E8FA]"
+                                <button
+                                  type="button"
+                                  onClick={(e) => {
+                                    e.stopPropagation();
+                                    handleOpenReport(pax.testReportUrl);
+                                  }}
+                                  className="text-[10px] font-bold text-[#0878F9] hover:underline flex items-center gap-1 bg-[#EAF5FF] px-2 py-0.5 rounded-md border border-[#D8E8FA] cursor-pointer"
                                 >
                                   <span>Open Report</span>
                                   <ExternalLink className="w-3 h-3" />
-                                </a>
+                                </button>
                               </div>
                             )}
                           </div>
@@ -497,15 +503,14 @@ export default function PaxTestingPage() {
                         </p>
                       </div>
                     </div>
-                    <a
-                      href={getReportUrl(selectedPax.testReportUrl)}
-                      target="_blank"
-                      rel="noopener noreferrer"
-                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs inline-flex items-center gap-1.5 shrink-0 shadow-2xs transition-colors"
+                    <button
+                      type="button"
+                      onClick={() => handleOpenReport(selectedPax.testReportUrl)}
+                      className="px-3 py-1.5 rounded-lg bg-emerald-600 hover:bg-emerald-700 text-white font-bold text-xs inline-flex items-center gap-1.5 shrink-0 shadow-2xs transition-colors cursor-pointer"
                     >
                       <span>Open Report</span>
                       <ExternalLink className="w-3.5 h-3.5" />
-                    </a>
+                    </button>
                   </div>
                 )}
 

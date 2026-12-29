@@ -4,7 +4,7 @@ import { useState, useEffect } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useSession } from "next-auth/react";
-import api, { getMediaUrl, resolveMediaUrl } from "@/lib/api";
+import api, { openProtectedMedia } from "@/lib/api";
 import { toast } from "sonner";
 import {
   FileCheck2,
@@ -680,18 +680,23 @@ export default function InvoiceOrderDetailPage() {
                 <div className="flex flex-wrap items-center gap-2">
                   {io.documents && io.documents.length > 0 ? (
                     io.documents.map((doc: any, dIdx: number) => (
-                      <a
+                      <button
                         key={dIdx}
-                        href={getMediaUrl(doc.fileReference)}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#0878F9] hover:bg-[#0667DB] text-white rounded-xl text-xs font-bold transition-all shadow-xs"
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await openProtectedMedia(doc.fileReference, doc.fileName);
+                          } catch {
+                            toast.error("Failed to open document. Please verify your access permissions.");
+                          }
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 bg-[#0878F9] hover:bg-[#0667DB] text-white rounded-xl text-xs font-bold transition-all shadow-xs cursor-pointer"
                         title="Open admin-uploaded supplier invoice"
                       >
                         <FileText className="w-4 h-4" />
                         <span>View Admin Uploaded Invoice ({doc.fileName})</span>
                         <ExternalLink className="w-3.5 h-3.5 opacity-80" />
-                      </a>
+                      </button>
                     ))
                   ) : (
                     <div className="text-xs text-slate-400 italic bg-[#F8FAFC] px-3 py-1.5 rounded-xl border border-dashed border-[#D8E8FA]">
@@ -1099,10 +1104,9 @@ export default function InvoiceOrderDetailPage() {
                     type="button"
                     onClick={async () => {
                       try {
-                        const url = await resolveMediaUrl(doc.fileReference);
-                        if (url) window.open(url, "_blank", "noopener,noreferrer");
+                        await openProtectedMedia(doc.fileReference, doc.fileName);
                       } catch {
-                        toast.error("Failed to open document");
+                        toast.error("Failed to open document. Please verify your access permissions.");
                       }
                     }}
                     className="p-1.5 hover:bg-[#EAF5FF] text-[#0878F9] rounded-lg transition-colors ml-2 shrink-0 cursor-pointer"

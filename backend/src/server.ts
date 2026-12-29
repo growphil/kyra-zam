@@ -35,6 +35,7 @@ import { mediaRoutes } from "./routes/media";
 import { expenseRoutes } from "./routes/expenses";
 import { getFactoryFinancialSettings } from "./services/factorySettings.service";
 import { websocketRoutes } from "./routes/websocket";
+import { createStaticDocumentSecurityHook } from "./middleware/staticAuth";
 
 
 
@@ -68,44 +69,14 @@ async function main() {
   await app.register(authPlugin);
   await app.register(multipartPlugin);
   await app.register(websocketPlugin);
-  // Intercept and protect sensitive confidential legacy directories served from /public/
-  app.addHook("onRequest", async (req: FastifyRequest, reply: FastifyReply) => {
-    const url = req.url.toLowerCase();
-    if (
-      url.includes("/uploads/payments") ||
-      url.includes("/uploads/reports") ||
-      url.includes("/uploads/po-attachments") ||
-      url.includes("/uploads/documents")
-    ) {
-      try {
-        await req.jwtVerify();
-        const user = req.user as any;
-        const roles: string[] = user?.roles || [];
-        const isPrivileged = roles.some((r) =>
-          [
-            "ULTRA_ADMIN",
-            "ADMIN",
-            "SUPERADMIN",
-            "ACCOUNTANT",
-            "PAX_TEST_ENGINEER",
-            "TEST_ENGINEER",
-            "SUPERVISOR",
-            "PURCHASE_MANAGER",
-            "QC",
-            "HR_PAYROLL"
-          ].includes(r)
-        );
-        if (!isPrivileged) {
-          return reply.code(403).send({ error: "Forbidden: Access to confidential legacy documents is restricted." });
-        }
-      } catch {
-        return reply.code(401).send({ error: "Unauthorized: Access to confidential documents requires authentication." });
-      }
-    }
-  });
+  const publicRoot = path.join(__dirname, "../public");
+
+  // Protect confidential legacy document directories under /public/uploads/ with
+  // strict path normalization, live DB user/role verification, and private cache headers.
+  app.addHook("onRequest", createStaticDocumentSecurityHook(publicRoot));
 
   await app.register(fastifyStatic, {
-    root: path.join(__dirname, "../public"),
+    root: publicRoot,
     prefix: "/public/",
   });
 

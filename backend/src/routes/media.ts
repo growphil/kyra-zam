@@ -1,6 +1,7 @@
 import { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import { MediaService } from "../services/media.service";
 import { MediaCategory, MediaVisibility } from "../types/media.types";
+import { prisma } from "../prisma";
 import { z } from "zod";
 
 const InitiateUploadSchema = z.object({
@@ -20,18 +21,8 @@ const CompleteUploadSchema = z.object({
 });
 
 export async function mediaRoutes(fastify: FastifyInstance) {
-  // Common authentication handler for all media routes
-  const authenticate = async (request: FastifyRequest, reply: FastifyReply) => {
-    try {
-      await request.jwtVerify();
-      const payload = request.user as any;
-      if (!payload?.id) {
-        return reply.status(401).send({ error: "Unauthorized", message: "Invalid session token" });
-      }
-    } catch (err: any) {
-      return reply.status(401).send({ error: "Unauthorized", message: "Invalid or expired session" });
-    }
-  };
+  // Common authentication handler for all media routes (verifies live DB user status & roles)
+  const authenticate = fastify.authenticate;
 
   // POST /media/upload/initiate - Initiate S3 Presigned Upload
   fastify.post(
@@ -119,13 +110,12 @@ export async function mediaRoutes(fastify: FastifyInstance) {
 
       let user: { id: string; roles: string[] } = { id: "anonymous", roles: [] };
 
-      // Authenticate via query token or Bearer header if provided
+      // Authenticate via query token or Bearer header if provided, checking live DB user status & roles
+      let decodedId: string | null = null;
       if (token) {
         try {
           const decoded = fastify.jwt.verify(token) as any;
-          if (decoded?.id) {
-            user = { id: decoded.id, roles: decoded.roles || [] };
-          }
+          if (decoded?.id) decodedId = decoded.id;
         } catch {
           // Token invalid
         }
@@ -133,12 +123,23 @@ export async function mediaRoutes(fastify: FastifyInstance) {
         try {
           await request.jwtVerify();
           const payload = request.user as any;
-          if (payload?.id) {
-            user = { id: payload.id, roles: payload.roles || [] };
-          }
+          if (payload?.id) decodedId = payload.id;
         } catch {
           // Not authenticated via header
         }
+      }
+
+      if (decodedId) {
+        const dbUser = await prisma.user.findUnique({
+          where: { id: decodedId },
+          select: { id: true, roles: true, isActive: true },
+        });
+        if (!dbUser || !dbUser.isActive) {
+          return reply.status(dbUser ? 403 : 401).send({
+            error: dbUser ? "Forbidden: User account is inactive." : "Unauthorized: Invalid session.",
+          });
+        }
+        user = { id: dbUser.id, roles: dbUser.roles as string[] };
       }
 
       try {

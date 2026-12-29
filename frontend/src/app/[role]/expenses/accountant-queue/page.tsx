@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import api, { getApiBaseUrl } from "@/lib/api";
+import api, { openProtectedMedia } from "@/lib/api";
 import {
   ShieldCheck,
   CheckCircle2,
@@ -150,22 +150,23 @@ export default function AccountantVerificationQueuePage() {
                     <td className="p-3">
                       {exp.attachments && exp.attachments.length > 0 ? (
                         <div className="flex items-center gap-1">
-                          {exp.attachments.map((att: any, i: number) => {
-                            const apiBase = getApiBaseUrl();
-                            const fileUrl = att.fileUrl.startsWith("http") ? att.fileUrl : `${apiBase}${att.fileUrl}`;
-                            return (
-                              <a
+                          {exp.attachments.map((att: any, i: number) => (
+                              <button
                                 key={att.id || i}
-                                href={fileUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-600 font-bold text-[10px] flex items-center gap-1 hover:bg-blue-100"
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    await openProtectedMedia(att.fileUrl, att.fileName);
+                                  } catch {
+                                    toast.error("Unable to open proof document. Please verify your access permissions.");
+                                  }
+                                }}
+                                className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-600 font-bold text-[10px] flex items-center gap-1 hover:bg-blue-100 cursor-pointer"
                               >
                                 <span>Proof #{i + 1}</span>
                                 <ExternalLink className="w-2.5 h-2.5" />
-                              </a>
-                            );
-                          })}
+                              </button>
+                          ))}
                         </div>
                       ) : (
                         <span className="text-slate-400 italic text-[11px]">No proof</span>

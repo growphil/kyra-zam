@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import api, { getApiBaseUrl } from "@/lib/api";
+import api, { openProtectedMedia } from "@/lib/api";
+import { toast } from "sonner";
 import {
   FileText,
   Search,
@@ -221,19 +222,23 @@ export default function OfficialExpenseLedgerPage() {
                   </td>
                   <td className="p-3 text-right">
                     {entry.expense?.attachments && entry.expense.attachments.length > 0 ? (
-                      <a
-                        href={
-                          entry.expense.attachments[0].fileUrl.startsWith("http")
-                            ? entry.expense.attachments[0].fileUrl
-                            : `${getApiBaseUrl()}${entry.expense.attachments[0].fileUrl}`
-                        }
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[10px] inline-flex items-center gap-1"
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await openProtectedMedia(
+                              entry.expense.attachments[0].fileUrl,
+                              entry.expense.attachments[0].fileName
+                            );
+                          } catch {
+                            toast.error("Unable to open document. Please verify your access permissions.");
+                          }
+                        }}
+                        className="px-2 py-1 rounded-lg bg-slate-100 hover:bg-slate-200 text-slate-700 font-bold text-[10px] inline-flex items-center gap-1 cursor-pointer"
                       >
                         <span>View</span>
                         <ExternalLink className="w-2.5 h-2.5" />
-                      </a>
+                      </button>
                     ) : (
                       <span className="text-slate-400 text-[10px]">None</span>
                     )}

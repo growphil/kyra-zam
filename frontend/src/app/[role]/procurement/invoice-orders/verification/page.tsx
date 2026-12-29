@@ -2,7 +2,7 @@
 
 import { useState, useMemo } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import api, { resolveMediaUrl } from "@/lib/api";
+import api, { openProtectedMedia } from "@/lib/api";
 import { toast } from "sonner";
 import {
   ShieldCheck,
@@ -66,14 +66,9 @@ export default function InventoryVerificationQueuePage() {
     if (!fileReference) return;
     setOpeningDocRef(fileReference);
     try {
-      const url = await resolveMediaUrl(fileReference);
-      if (url) {
-        window.open(url, "_blank", "noopener,noreferrer");
-      } else {
-        toast.error("Unable to resolve document URL");
-      }
+      await openProtectedMedia(fileReference);
     } catch {
-      toast.error("Failed to open document");
+      toast.error("Failed to open document. Please verify your access permissions.");
     } finally {
       setOpeningDocRef(null);
     }

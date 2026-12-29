@@ -38,11 +38,17 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
     setZoom(1);
     setRotation(0);
 
+    let createdBlobUrl: string | null = null;
     resolveMediaUrl(effectiveSource)
       .then((res) => {
         if (isMounted) {
+          if (res.startsWith("blob:")) {
+            createdBlobUrl = res;
+          }
           setResolvedUrl(res);
           setIsLoading(false);
+        } else if (res.startsWith("blob:")) {
+          window.URL.revokeObjectURL(res);
         }
       })
       .catch(() => {
@@ -54,6 +60,9 @@ export const MediaViewer: React.FC<MediaViewerProps> = ({
 
     return () => {
       isMounted = false;
+      if (createdBlobUrl) {
+        window.URL.revokeObjectURL(createdBlobUrl);
+      }
     };
   }, [isOpen, effectiveSource]);
 

@@ -3,7 +3,7 @@
 import { useEffect, useState, useMemo } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useParams, useRouter } from "next/navigation";
-import api from "@/lib/api";
+import api, { openProtectedMedia } from "@/lib/api";
 import { motion, AnimatePresence } from "framer-motion";
 import { 
   Package, 
@@ -1095,15 +1095,20 @@ export default function AllPaxRegisterPage() {
                                 </p>
                               </div>
                             </div>
-                            <a
-                              href={singlePackDetails.testReportUrl}
-                              target="_blank"
-                              rel="noreferrer"
-                              className="px-3.5 py-1.5 rounded-xl bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-100 font-bold text-xs transition-all flex items-center gap-1 shadow-2xs"
+                            <button
+                              type="button"
+                              onClick={async () => {
+                                try {
+                                  await openProtectedMedia(singlePackDetails.testReportUrl);
+                                } catch {
+                                  toast.error("Failed to open test report.");
+                                }
+                              }}
+                              className="px-3.5 py-1.5 rounded-xl bg-white border border-emerald-300 text-emerald-800 hover:bg-emerald-100 font-bold text-xs transition-all flex items-center gap-1 shadow-2xs cursor-pointer"
                             >
                               <span>View Report</span>
                               <ExternalLink className="w-3.5 h-3.5" />
-                            </a>
+                            </button>
                           </div>
                         )}
 

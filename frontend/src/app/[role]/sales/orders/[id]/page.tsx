@@ -2,7 +2,8 @@
 
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import api, { getMediaUrl } from "@/lib/api";
+import api, { openProtectedMedia } from "@/lib/api";
+import { SecureMediaImage } from "@/components/media/SecureMediaImage";
 import { 
   ClipboardList, 
   ArrowLeft, 
@@ -1497,14 +1498,19 @@ export default function SalesOrderDetailPage() {
                           </span>
                         </div>
                         <div className="flex items-center gap-2 shrink-0">
-                          <a
-                            href={getMediaUrl(paymentProofUrl)}
-                            target="_blank"
-                            rel="noopener noreferrer"
-                            className="text-[10px] font-bold text-[#0878F9] hover:underline"
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              try {
+                                await openProtectedMedia(paymentProofUrl);
+                              } catch {
+                                toast.error("Failed to open payment proof.");
+                              }
+                            }}
+                            className="text-[10px] font-bold text-[#0878F9] hover:underline cursor-pointer"
                           >
                             Preview
-                          </a>
+                          </button>
                           <button
                             type="button"
                             onClick={() => setPaymentProofUrl("")}
@@ -1747,43 +1753,48 @@ export default function SalesOrderDetailPage() {
 
             <div className="flex items-center justify-center p-2 bg-[#F4F9FF] rounded-2xl max-h-[70vh] overflow-auto border border-[#D8E8FA]">
               {selectedProofUrl.match(/\.(jpeg|jpg|gif|png|webp)$/i) ? (
-                <img 
-                  src={getMediaUrl(selectedProofUrl)} 
-                  alt="Payment Proof" 
-                  className="max-h-[65vh] w-auto max-w-full object-contain rounded-lg shadow-sm" 
-                  onError={(e) => {
-                    const target = e.currentTarget;
-                    target.onerror = null;
-                    target.style.opacity = "0.4";
-                  }}
+                <SecureMediaImage
+                  src={selectedProofUrl}
+                  alt="Payment Proof"
+                  className="max-h-[65vh] w-auto max-w-full object-contain rounded-lg shadow-sm"
                 />
               ) : (
                 <div className="p-8 text-center space-y-3">
                   <FileText className="w-12 h-12 text-[#0878F9] mx-auto" />
                   <p className="text-xs text-[#0B2148] font-mono">{selectedProofUrl.split("/").pop()}</p>
-                  <a
-                    href={getMediaUrl(selectedProofUrl)}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-2 px-4 py-2 bg-[#0878F9] text-white font-bold text-xs rounded-xl hover:bg-[#0665d0] transition-colors"
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await openProtectedMedia(selectedProofUrl);
+                      } catch {
+                        toast.error("Failed to open payment proof. Please verify your access permissions.");
+                      }
+                    }}
+                    className="inline-flex items-center gap-2 px-4 py-2 bg-[#0878F9] text-white font-bold text-xs rounded-xl hover:bg-[#0665d0] transition-colors cursor-pointer"
                   >
                     <ExternalLink className="w-4 h-4" />
                     Open Document in New Tab
-                  </a>
+                  </button>
                 </div>
               )}
             </div>
 
             <div className="flex justify-end gap-2 pt-2 border-t border-[#D8E8FA]">
-              <a
-                href={getMediaUrl(selectedProofUrl)}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="px-4 py-2 bg-[#F4F9FF] hover:bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA] hover:border-[#0878F9]/40 font-bold text-xs rounded-xl flex items-center gap-1.5 transition-colors"
+              <button
+                type="button"
+                onClick={async () => {
+                  try {
+                    await openProtectedMedia(selectedProofUrl);
+                  } catch {
+                    toast.error("Failed to open payment proof. Please verify your access permissions.");
+                  }
+                }}
+                className="px-4 py-2 bg-[#F4F9FF] hover:bg-[#EAF5FF] text-[#0878F9] border border-[#D8E8FA] hover:border-[#0878F9]/40 font-bold text-xs rounded-xl flex items-center gap-1.5 transition-colors cursor-pointer"
               >
                 <ExternalLink className="w-3.5 h-3.5" />
                 Open File
-              </a>
+              </button>
               <button
                 type="button"
                 onClick={() => setSelectedProofUrl(null)}

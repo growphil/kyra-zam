@@ -3,7 +3,7 @@
 import { useEffect, useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
 import { useRouter, useParams, useSearchParams } from "next/navigation";
-import api from "@/lib/api";
+import api, { openProtectedMedia } from "@/lib/api";
 import { motion, AnimatePresence } from "framer-motion";
 import { 
   Package, 
@@ -506,16 +506,21 @@ export default function PaxQcQueuePage() {
                 </div>
 
                 {reviewPax.testReportUrl && (
-                  <a
-                    href={reviewPax.testReportUrl}
-                    target="_blank"
-                    rel="noreferrer"
-                    className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-emerald-300 rounded-xl text-xs font-bold text-emerald-800 hover:bg-emerald-50"
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      try {
+                        await openProtectedMedia(reviewPax.testReportUrl);
+                      } catch {
+                        toast.error("Failed to open test report.");
+                      }
+                    }}
+                    className="flex items-center gap-1.5 px-3 py-1.5 bg-white border border-emerald-300 rounded-xl text-xs font-bold text-emerald-800 hover:bg-emerald-50 cursor-pointer"
                   >
                     <FileText className="w-3.5 h-3.5" />
                     View Industrial Test Report
                     <ExternalLink className="w-3 h-3" />
-                  </a>
+                  </button>
                 )}
               </div>
 

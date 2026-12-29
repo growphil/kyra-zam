@@ -2,7 +2,7 @@
 
 import { useState } from "react";
 import { useQuery, useMutation, useQueryClient } from "@tanstack/react-query";
-import api, { getApiBaseUrl } from "@/lib/api";
+import api, { openProtectedMedia } from "@/lib/api";
 import {
   ShieldCheck,
   CheckCircle2,
@@ -406,22 +406,23 @@ export default function SuperadminApprovalsPage() {
                     <td className="p-3">
                       {exp.attachments && exp.attachments.length > 0 ? (
                         <div className="flex items-center gap-1">
-                          {exp.attachments.map((att: any, i: number) => {
-                            const apiBase = getApiBaseUrl();
-                            const fileUrl = att.fileUrl.startsWith("http") ? att.fileUrl : `${apiBase}${att.fileUrl}`;
-                            return (
-                              <a
+                          {exp.attachments.map((att: any, i: number) => (
+                              <button
                                 key={att.id || i}
-                                href={fileUrl}
-                                target="_blank"
-                                rel="noopener noreferrer"
-                                className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-600 font-bold text-[10px] flex items-center gap-1 hover:bg-blue-100"
+                                type="button"
+                                onClick={async () => {
+                                  try {
+                                    await openProtectedMedia(att.fileUrl, att.fileName);
+                                  } catch {
+                                    toast.error("Unable to open proof document. Please verify your access permissions.");
+                                  }
+                                }}
+                                className="px-2 py-0.5 rounded bg-blue-50 border border-blue-200 text-blue-600 font-bold text-[10px] flex items-center gap-1 hover:bg-blue-100 cursor-pointer"
                               >
                                 <span>Proof #{i + 1}</span>
                                 <ExternalLink className="w-2.5 h-2.5" />
-                              </a>
-                            );
-                          })}
+                              </button>
+                          ))}
                         </div>
                       ) : (
                         <span className="text-slate-400 italic text-[11px]">No proof</span>
@@ -587,16 +588,18 @@ export default function SuperadminApprovalsPage() {
 
               {selectedExpense.attachments && selectedExpense.attachments.length > 0 ? (
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
-                  {selectedExpense.attachments.map((att: any, i: number) => {
-                    const apiBase = getApiBaseUrl();
-                    const fileUrl = att.fileUrl.startsWith("http") ? att.fileUrl : `${apiBase}${att.fileUrl}`;
-                    return (
-                      <a
+                  {selectedExpense.attachments.map((att: any, i: number) => (
+                      <button
                         key={att.id || i}
-                        href={fileUrl}
-                        target="_blank"
-                        rel="noopener noreferrer"
-                        className="flex items-center justify-between p-3 rounded-xl bg-blue-50/60 border border-blue-200 hover:bg-blue-100/70 transition-all text-xs group"
+                        type="button"
+                        onClick={async () => {
+                          try {
+                            await openProtectedMedia(att.fileUrl, att.fileName);
+                          } catch {
+                            toast.error("Unable to open proof document. Please verify your access permissions.");
+                          }
+                        }}
+                        className="flex items-center justify-between p-3 rounded-xl bg-blue-50/60 border border-blue-200 hover:bg-blue-100/70 transition-all text-xs group text-left cursor-pointer"
                       >
                         <div className="flex items-center gap-2 truncate">
                           <FileText className="w-4 h-4 text-blue-600 shrink-0" />
@@ -606,9 +609,8 @@ export default function SuperadminApprovalsPage() {
                           </div>
                         </div>
                         <ExternalLink className="w-3.5 h-3.5 text-blue-600 shrink-0 ml-2" />
-                      </a>
-                    );
-                  })}
+                      </button>
+                  ))}
                 </div>
               ) : (
                 <div className="p-3 rounded-xl bg-slate-50 border border-slate-200 text-center text-xs text-slate-400 italic">
