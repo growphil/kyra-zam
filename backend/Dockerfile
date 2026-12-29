@@ -28,6 +28,7 @@ COPY src ./src/
 
 # Compile TypeScript to dist/
 RUN npm run build
+RUN mkdir -p dist/generated && cp -a src/generated/client dist/generated/client && test -f dist/generated/client/index.js
 
 # Prune devDependencies to keep production image lean
 RUN npm prune --production
